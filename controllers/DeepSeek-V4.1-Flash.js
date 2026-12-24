@@ -1,0 +1,893 @@
+(function (root) {
+  'use strict';
+  const TA = root.TankArena = root.TankArena || {};
+  const CFG = TA.CONFIG;
+
+  // DeepSeek-V4.1-Flash：确定性计算型 · 零自伤 · 安全区纪律 · 防守反击
+  // 依据《DeepSeek-V4.1-Flash-策略.md》实现；所有数值实时读取 state/config。
+
+  const clamp = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
+  const TAU = Math.PI * 2;
+  const angleDiff = (a, b) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
+
+  const TANK_R = CFG.tankRadius;           // 15
+  const BULLET_R = CFG.bulletRadius;       // 4
+  const HIT_R = TANK_R + BULLET_R;         // 19
+  const HIT_R2 = HIT_R * HIT_R;
+  const MUZZLE = TANK_R + 8;               // 23
+  const WALL_HALF = CFG.wallThick / 2;     // 5.5
+  const CELL = CFG.CELL || 80;
+  const COLS = CFG.COLS || 12;
+  const ROWS = CFG.ROWS || 8;
+  const ARENA_W = CFG.arenaWidth || 960;
+  const ARENA_H = CFG.arenaHeight || 640;
+  const TICK_DT = 1 / (CFG.tickRate || 60);
+  const SUB_DT = TICK_DT / 2;
+  const BULLET_LIFETIME = CFG.bulletLifetime || 4.0;
+  const IMMUNE_TIME = CFG.bounceImmune || 0.05;
+  const FIRE_COOLDOWN = CFG.fireCooldown || 0.28;
+  const CZ_BORDER = (CFG.centerZone && CFG.centerZone.borderThick) || 6;
+  const ZONES = CFG.safeZones || [
+    { wait: 12, shrink: 10, grid: [1, 1, 10, 6] },
+    { wait: 12, shrink: 10, grid: [2, 2, 8, 4] },
+    { wait: 12, shrink: 10, grid: [3, 3, 6, 2] },
+    { wait: 12, shrink: 10, grid: [4, 3, 4, 2] }
+  ];
+
+  function circleRectHit(cx, cy, r, rect) {
+    const nx = clamp(cx, rect.x1, rect.x2), ny = clamp(cy, rect.y1, rect.y2);
+    const dx = cx - nx, dy = cy - ny;
+    return dx * dx + dy * dy < r * r;
+  }
+
+  function pushOutOfRectInto(body, rect, r, out) {
+    const nx = clamp(body.x, rect.x1, rect.x2), ny = clamp(body.y, rect.y1, rect.y2);
+    const dx = body.x - nx, dy = body.y - ny;
+    const d = Math.sqrt(dx * dx + dy * dy);
+    if (d < 1e-6) {
+      const dl = body.x - rect.x1, dr = rect.x2 - body.x;
+      const dt = body.y - rect.y1, db = rect.y2 - body.y;
+      const m = Math.min(dl, dr, dt, db);
+      if (m === dl) { body.x = rect.x1 - r - 0.5; out.nx = -1; out.ny = 0; return; }
+      if (m === dr) { body.x = rect.x2 + r + 0.5; out.nx = 1; out.ny = 0; return; }
+      if (m === dt) { body.y = rect.y1 - r - 0.5; out.nx = 0; out.ny = -1; return; }
+      body.y = rect.y2 + r + 0.5; out.nx = 0; out.ny = 1; return;
+    }
+    const ux = dx / d, uy = dy / d;
+    body.x = nx + ux * (r + 0.5);
+    body.y = ny + uy * (r + 0.5);
+    out.nx = ux; out.ny = uy;
+  }
+
+  function buildWallIndex(walls) {
+    const rects = walls.map(w => w.y1 === w.y2
+      ? { x1: Math.min(w.x1, w.x2), y1: w.y1 - WALL_HALF, x2: Math.max(w.x1, w.x2), y2: w.y1 + WALL_HALF }
+      : { x1: w.x1 - WALL_HALF, y1: Math.min(w.y1, w.y2), x2: w.x1 + WALL_HALF, y2: Math.max(w.y1, w.y2) });
+    const buckets = new Array(COLS * ROWS);
+    for (let i = 0; i < buckets.length; i++) buckets[i] = [];
+    const MARGIN = 24;
+    for (let i = 0; i < rects.length; i++) {
+      const r = rects[i];
+      const c0 = clamp(Math.floor((r.x1 - MARGIN) / CELL), 0, COLS - 1);
+      const c1 = clamp(Math.floor((r.x2 + MARGIN) / CELL), 0, COLS - 1);
+      const r0 = clamp(Math.floor((r.y1 - MARGIN) / CELL), 0, ROWS - 1);
+      const r1 = clamp(Math.floor((r.y2 + MARGIN) / CELL), 0, ROWS - 1);
+      for (let ry = r0; ry <= r1; ry++) for (let cx = c0; cx <= c1; cx++) buckets[ry * COLS + cx].push(i);
+    }
+    const vBlock = Array.from({ length: COLS + 1 }, () => new Uint8Array(ROWS));
+    const hBlock = Array.from({ length: ROWS + 1 }, () => new Uint8Array(COLS));
+    for (const w of walls) {
+      if (w.y1 === w.y2) {
+        const gy = Math.round(w.y1 / CELL), x0 = Math.round(Math.min(w.x1, w.x2) / CELL);
+        if (gy > 0 && gy < ROWS && x0 >= 0 && x0 < COLS) hBlock[gy][x0] = 1;
+      } else {
+        const gx = Math.round(w.x1 / CELL), y0 = Math.round(Math.min(w.y1, w.y2) / CELL);
+        if (gx > 0 && gx < COLS && y0 >= 0 && y0 < ROWS) vBlock[gx][y0] = 1;
+      }
+    }
+    return { rects, buckets, vBlock, hBlock };
+  }
+
+  function findWallRect(wi, x, y, r) {
+    const cx = clamp(Math.floor(x / CELL), 0, COLS - 1);
+    const cy = clamp(Math.floor(y / CELL), 0, ROWS - 1);
+    const b = wi.buckets[cy * COLS + cx];
+    for (let i = 0; i < b.length; i++) {
+      const rect = wi.rects[b[i]];
+      if (circleRectHit(x, y, r, rect)) return rect;
+    }
+    return null;
+  }
+
+  function clearanceAt(wi, x, y) {
+    let best = Infinity;
+    const rects = wi.rects;
+    for (let i = 0; i < rects.length; i++) {
+      const r = rects[i];
+      const dx = x < r.x1 ? r.x1 - x : (x > r.x2 ? x - r.x2 : 0);
+      const dy = y < r.y1 ? r.y1 - y : (y > r.y2 ? y - r.y2 : 0);
+      const d = Math.sqrt(dx * dx + dy * dy);
+      if (d < best) best = d;
+    }
+    return best;
+  }
+
+  function buildCenterRects(cz) {
+    const c = CZ_BORDER / 2;
+    return [
+      { x1: cz.x, y1: cz.y - c, x2: cz.x + cz.w, y2: cz.y + c, side: 'top' },
+      { x1: cz.x, y1: cz.y + cz.h - c, x2: cz.x + cz.w, y2: cz.y + cz.h + c, side: 'bottom' },
+      { x1: cz.x - c, y1: cz.y, x2: cz.x + c, y2: cz.y + cz.h, side: 'left' },
+      { x1: cz.x + cz.w - c, y1: cz.y, x2: cz.x + cz.w + c, y2: cz.y + cz.h, side: 'right' }
+    ];
+  }
+
+  const insideCZ = (x, y, cz) => x >= cz.x && x <= cz.x + cz.w && y >= cz.y && y <= cz.y + cz.h;
+  const zoneMargin = (x, y, z) => Math.min(x - z.x, z.x + z.w - x, y - z.y, z.y + z.h - y);
+  const inArena = (x, y, m) => x >= m && x <= ARENA_W - m && y >= m && y <= ARENA_H - m;
+
+  function insetRect(r, m) {
+    const x = r.x + m, y = r.y + m, w = r.w - m * 2, h = r.h - m * 2;
+    if (w < 1 || h < 1) return { x: r.x + r.w / 2, y: r.y + r.h / 2, w: 0, h: 0 };
+    return { x, y, w, h };
+  }
+  function distToRect(x, y, r) {
+    const dx = x < r.x ? r.x - x : (x > r.x + r.w ? x - (r.x + r.w) : 0);
+    const dy = y < r.y ? r.y - y : (y > r.y + r.h ? y - (r.y + r.h) : 0);
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+  function clampToRect(x, y, r) {
+    return { x: clamp(x, r.x, r.x + r.w), y: clamp(y, r.y, r.y + r.h) };
+  }
+  function rectFromGrid(g) {
+    return { x: g[0] * CELL, y: g[1] * CELL, w: g[2] * CELL, h: g[3] * CELL };
+  }
+
+  // 与引擎同构的子弹推进：每 tick 2 个子步（1/120 s），逐 tick 扣减弹射免疫。
+  function runBullet(sim, x, y, vx, vy, bouncesLeft, immune, maxTime, withTanks, onStep) {
+    const W = sim.W, H = sim.H, wi = sim.wallIdx, centerRects = sim.centerRects;
+    const cz = sim.cz, active = sim.active;
+    const maxTicks = Math.ceil(maxTime / TICK_DT);
+    const body = { x: 0, y: 0 };
+    const outN = { nx: 0, ny: 0 };
+    let life = 0;
+    for (let tick = 1; tick <= maxTicks; tick++) {
+      life += TICK_DT;
+      if (life >= sim.lifetime - 1e-9) return null;
+      immune = Math.max(0, immune - TICK_DT);
+      for (let s = 0; s < 2; s++) {
+        const prevX = x, prevY = y;
+        x += vx * SUB_DT; y += vy * SUB_DT;
+        let hitBound = false;
+        if (x < BULLET_R) { x = BULLET_R; vx = Math.abs(vx); hitBound = true; }
+        else if (x > W - BULLET_R) { x = W - BULLET_R; vx = -Math.abs(vx); hitBound = true; }
+        if (y < BULLET_R) { y = BULLET_R; vy = Math.abs(vy); hitBound = true; }
+        else if (y > H - BULLET_R) { y = H - BULLET_R; vy = -Math.abs(vy); hitBound = true; }
+        if (hitBound) {
+          if (bouncesLeft <= 0) return null;
+          if (immune <= 0) { bouncesLeft--; immune = sim.immuneTime; }
+        }
+        let hr = findWallRect(wi, x, y, BULLET_R);
+        if (!hr && active && prevX >= cz.x && prevX <= cz.x + cz.w && prevY >= cz.y && prevY <= cz.y + cz.h) {
+          for (let ci = 0; ci < centerRects.length; ci++) {
+            const r = centerRects[ci];
+            if (!circleRectHit(x, y, BULLET_R, r)) continue;
+            const outward = (r.side === 'left' && vx < 0) || (r.side === 'right' && vx > 0) ||
+                            (r.side === 'top' && vy < 0) || (r.side === 'bottom' && vy > 0);
+            if (outward) { hr = r; break; }
+          }
+        }
+        if (hr) {
+          if (bouncesLeft <= 0) return null;
+          body.x = x; body.y = y;
+          pushOutOfRectInto(body, hr, BULLET_R, outN);
+          x = body.x; y = body.y;
+          if (Math.abs(outN.nx) > Math.abs(outN.ny)) vx = -vx; else vy = -vy;
+          if (immune <= 0) { bouncesLeft--; immune = sim.immuneTime; }
+        }
+        const t = (tick - 1) * TICK_DT + (s + 1) * SUB_DT;
+        if (withTanks) {
+          const tanks = sim.tanks;
+          for (let ti = 0; ti < tanks.length; ti++) {
+            const tk = tanks[ti];
+            if (!tk.alive) continue;
+            const ddx = x - tk.x, ddy = y - tk.y;
+            if (ddx * ddx + ddy * ddy <= HIT_R2) {
+              return { hitId: tk.id, t, x, y, bouncesUsed: sim.bouncesInit - bouncesLeft };
+            }
+          }
+        }
+        if (onStep) {
+          const cont = onStep(x, y, t);
+          if (cont === false) return null;
+        }
+      }
+    }
+    return null;
+  }
+
+  function traceShotAngle(sim, angle, maxTime) {
+    const me = sim.me;
+    const c = Math.cos(angle), s = Math.sin(angle);
+    return runBullet(sim, me.x + c * MUZZLE, me.y + s * MUZZLE, c * sim.bs, s * sim.bs,
+      sim.bouncesInit, 0, maxTime, true, null);
+  }
+
+  function lineClearWalls(wi, x1, y1, x2, y2) {
+    const dx = x2 - x1, dy = y2 - y1;
+    const d = Math.hypot(dx, dy);
+    const steps = Math.ceil(d / 10);
+    for (let i = 1; i < steps; i++) {
+      const t = i / steps;
+      if (findWallRect(wi, x1 + dx * t, y1 + dy * t, BULLET_R)) return false;
+    }
+    return true;
+  }
+
+  function escapeCount(wi, x, y, zone, speed) {
+    let count = 0;
+    for (let k = 0; k < 8; k++) {
+      const a = k * Math.PI / 4, ux = Math.cos(a), uy = Math.sin(a);
+      let ok = true;
+      for (let j = 1; j <= 4; j++) {
+        const t = j * 0.15;
+        const px = x + ux * speed * t, py = y + uy * speed * t;
+        if (!inArena(px, py, TANK_R + 2) || findWallRect(wi, px, py, TANK_R + 2)) { ok = false; break; }
+      }
+      if (ok) {
+        const ex = x + ux * speed * 0.6, ey = y + uy * speed * 0.6;
+        if (zoneMargin(ex, ey, zone) >= 0) count++;
+      }
+    }
+    return count;
+  }
+
+  function findWaypoint(wi, me, gx, gy, opt) {
+    const startCol = clamp(Math.floor(me.x / CELL), 0, COLS - 1);
+    const startRow = clamp(Math.floor(me.y / CELL), 0, ROWS - 1);
+    const goalCol = clamp(Math.floor(gx / CELL), 0, COLS - 1);
+    const goalRow = clamp(Math.floor(gy / CELL), 0, ROWS - 1);
+    const start = startRow * COLS + startCol, goal = goalRow * COLS + goalCol;
+    if (start === goal) return { x: gx, y: gy };
+    const N = COLS * ROWS;
+    const dist = new Float64Array(N).fill(Infinity);
+    const prev = new Int16Array(N).fill(-1);
+    const done = new Uint8Array(N);
+    dist[start] = 0;
+    const zoneRect = opt.zoneRect || null;
+    const allowCZ = !!opt.allowCZ;
+    for (let iter = 0; iter < N; iter++) {
+      let u = -1, best = Infinity;
+      for (let i = 0; i < N; i++) if (!done[i] && dist[i] < best) { best = dist[i]; u = i; }
+      if (u < 0) break;
+      if (u === goal) break;
+      done[u] = 1;
+      const uc = u % COLS, ur = (u / COLS) | 0;
+      const tryN = (v) => {
+        if (v < 0 || done[v]) return;
+        const vc = v % COLS, vr = (v / COLS) | 0;
+        const cx = vc * CELL + CELL / 2, cy = vr * CELL + CELL / 2;
+        let cost = 1;
+        if (zoneRect) {
+          const outside = cx < zoneRect.x || cx > zoneRect.x + zoneRect.w || cy < zoneRect.y || cy > zoneRect.y + zoneRect.h;
+          if (outside) cost += opt.zonePenalty != null ? opt.zonePenalty : 40;
+        }
+        if (opt.avoidCZ && insideCZ(cx, cy, opt.cz)) cost += 18;
+        const nd = dist[u] + cost;
+        if (nd < dist[v]) { dist[v] = nd; prev[v] = u; }
+      };
+      if (uc > 0 && !wi.vBlock[uc][ur]) tryN(u - 1);
+      if (uc < COLS - 1 && !wi.vBlock[uc + 1][ur]) tryN(u + 1);
+      if (ur > 0 && !wi.hBlock[ur][uc]) tryN(u - COLS);
+      if (ur < ROWS - 1 && !wi.hBlock[ur + 1][uc]) tryN(u + COLS);
+    }
+    if (prev[goal] < 0) return { x: gx, y: gy };
+    const path = [];
+    let cur = goal;
+    while (cur !== -1 && cur !== start) { path.push(cur); cur = prev[cur]; }
+    path.reverse();
+    if (!path.length) return { x: gx, y: gy };
+    let idx = 0;
+    let wx = (path[0] % COLS) * CELL + CELL / 2, wy = ((path[0] / COLS) | 0) * CELL + CELL / 2;
+    while (idx < path.length - 1 && Math.hypot(wx - me.x, wy - me.y) < 16) {
+      idx++;
+      wx = (path[idx] % COLS) * CELL + CELL / 2; wy = ((path[idx] / COLS) | 0) * CELL + CELL / 2;
+    }
+    if (Math.hypot(wx - me.x, wy - me.y) < 12 && idx === path.length - 1) return { x: gx, y: gy };
+    return { x: wx, y: wy };
+  }
+
+  function chooseRefuge(sim, me, zone, enemy, activeCZ) {
+    const r = insetRect(zone, 28);
+    if (r.w <= 0 || r.h <= 0) return { x: clamp(me.x, zone.x, zone.x + zone.w), y: clamp(me.y, zone.y, zone.y + zone.h) };
+    const cols = clamp(Math.round(r.w / 56), 2, 7), rows = clamp(Math.round(r.h / 48), 2, 5);
+    let best = null, bestScore = -Infinity;
+    for (let j = 0; j <= rows; j++) for (let i = 0; i <= cols; i++) {
+      const x = r.x + (r.w * i) / cols, y = r.y + (r.h * j) / rows;
+      if (activeCZ && insideCZ(x, y, sim.cz)) continue;
+      if (findWallRect(sim.wallIdx, x, y, TANK_R + 4)) continue;
+      const clr = clearanceAt(sim.wallIdx, x, y);
+      if (clr < 24) continue;
+      let s = 0;
+      if (enemy) {
+        const d = Math.hypot(x - enemy.x, y - enemy.y);
+        s += Math.min(d, 300) * 0.8;
+        if (!lineClearWalls(sim.wallIdx, x, y, enemy.x, enemy.y)) s += 140;
+      }
+      const dm = Math.hypot(x - me.x, y - me.y);
+      if (dm > 300) s -= (dm - 300) * 0.4;
+      s += Math.min(20, (clr - 24) * 0.5);
+      if (s > bestScore) { bestScore = s; best = { x, y }; }
+    }
+    if (!best) return { x: clamp(me.x, zone.x + 20, zone.x + zone.w - 20), y: clamp(me.y, zone.y + 20, zone.y + zone.h - 20) };
+    return best;
+  }
+
+  TA.registerController({
+    id: 'deepseek',
+    name: 'DeepSeek-V4.1-Flash',
+    color: '#5b8cff',
+    movementMode: 'free',
+    create() {
+      let wi = null, centerRects = null, centerZoneCache = null;
+      let lastFireTime = -10, lastFireTick = -100;
+      let lastMoveAngle = null;
+      let lastProgressTime = 0, prevHpSig = null;
+      let crossing = false, crossingGoal = null;
+      let lastBankTick = -100;
+
+      function ensureInit(state) {
+        if (!wi) wi = buildWallIndex(state.walls);
+        if (!centerRects) {
+          centerZoneCache = state.centerZone;
+          centerRects = buildCenterRects(centerZoneCache);
+        }
+        if (centerZoneCache && (state.centerZone.x !== centerZoneCache.x || state.centerZone.y !== centerZoneCache.y ||
+            state.centerZone.w !== centerZoneCache.w || state.centerZone.h !== centerZoneCache.h)) {
+          centerZoneCache = state.centerZone;
+          centerRects = buildCenterRects(centerZoneCache);
+        }
+      }
+
+      function decide(state) {
+        ensureInit(state);
+        const me = state.self;
+        const cfg = state.config || {};
+        const TS = cfg.tankSpeed || CFG.tankSpeed;
+        const BS = cfg.bulletSpeed || CFG.bulletSpeed;
+        const BOUNCES = cfg.bulletBounces != null ? cfg.bulletBounces : CFG.bulletBounces;
+        const MAX_AMMO = cfg.maxAmmo || CFG.maxAmmo;
+        const z = state.safeZone;
+        const cz = state.centerZone;
+        const active = state.centerBarrierActive === true;
+        const now = state.time;
+        const tick = state.tick;
+        const myInsideCZ = insideCZ(me.x, me.y, cz);
+        const mySide = me.x < cz.x ? -1 : (me.x > cz.x + cz.w ? 1 : 0);
+        const clearanceMe = clearanceAt(wi, me.x, me.y);
+        const sim = {
+          W: state.arena.width, H: state.arena.height, wallIdx: wi, centerRects,
+          cz, active, bs: BS, bouncesInit: BOUNCES, lifetime: BULLET_LIFETIME,
+          immuneTime: IMMUNE_TIME, tanks: state.tanks, meId: me.id, me
+        };
+
+        // 进度记录（用于僵持判定）：仅以可观测的 HP 变化为进展
+        let hpSig = 0;
+        for (let i = 0; i < state.tanks.length; i++) hpSig += state.tanks[i].hp * 31 + (state.tanks[i].alive ? 7 : 0);
+        if (prevHpSig === null) { prevHpSig = hpSig; lastProgressTime = now; }
+        else if (hpSig !== prevHpSig) { prevHpSig = hpSig; lastProgressTime = now; }
+
+        const enemies = [];
+        for (let i = 0; i < state.tanks.length; i++) {
+          const t = state.tanks[i];
+          if (t.alive && t.id !== me.id) enemies.push(t);
+        }
+        const enemiesByDist = enemies.slice().sort((a, b) => {
+          const da = Math.hypot(a.x - me.x, a.y - me.y), db = Math.hypot(b.x - me.x, b.y - me.y);
+          return da - db;
+        });
+        const nearest = enemiesByDist[0] || null;
+        const primary = enemies.slice().sort((a, b) => {
+          if (a.hp !== b.hp) return a.hp - b.hp;
+          const da = Math.hypot(a.x - me.x, a.y - me.y), db = Math.hypot(b.x - me.x, b.y - me.y);
+          if (Math.abs(da - db) > 1e-6) return da - db;
+          return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+        })[0] || null;
+        const enemyInsideCZ = enemies.some(e => insideCZ(e.x, e.y, cz));
+        const anyEnemyOpposite = enemies.some(e => !insideCZ(e.x, e.y, cz) && mySide !== 0 && ((e.x < cz.x) ? -1 : 1) !== mySide);
+
+        // 子弹分析（所有子弹按最多 4.0 s 寿命仿真；保留前 0.8 s 轨迹用于机动评估）
+        const bulletData = [];
+        for (let i = 0; i < state.bullets.length; i++) {
+          const b = state.bullets[i];
+          const pts = [];
+          let tti = Infinity;
+          runBullet(
+            sim, b.x, b.y, b.vx, b.vy, b.bouncesLeft, 0, BULLET_LIFETIME, false,
+            (x, y, t) => {
+              if (t <= 0.8 + 1e-9) pts.push(x, y);
+              if (tti === Infinity) {
+                const dx = x - me.x, dy = y - me.y;
+                if (dx * dx + dy * dy <= HIT_R2) tti = t;
+              }
+            });
+          bulletData.push({ id: b.id, ownerId: b.ownerId, pts, tti });
+        }
+        let urgent = false;
+        for (let i = 0; i < bulletData.length; i++) if (bulletData[i].tti <= 0.45) { urgent = true; break; }
+
+        // 模式判定
+        let mode = 'N';
+        const dNear = nearest ? Math.hypot(nearest.x - me.x, nearest.y - me.y) : 9999;
+        if (me.hp <= 1 || (me.ammo === 0 && dNear <= 480) ||
+            (nearest && dNear <= 260 && escapeCount(wi, me.x, me.y, z, TS) <= 1) ||
+            zoneMargin(me.x, me.y, z) < 0) {
+          mode = 'S';
+        } else {
+          let cautious = (me.hp === 2) || (me.ammo === 1) || (nearest !== null && dNear <= 170);
+          if (!cautious && enemies.length >= 2) {
+            for (let i = 0; i < enemies.length && !cautious; i++) {
+              const ei = enemies[i];
+              const di = Math.hypot(ei.x - me.x, ei.y - me.y);
+              if (di > 320) continue;
+              for (let j = i + 1; j < enemies.length; j++) {
+                const ej = enemies[j];
+                if (Math.hypot(ej.x - me.x, ej.y - me.y) > 320) continue;
+                const ai = Math.atan2(ei.y - me.y, ei.x - me.x);
+                const aj = Math.atan2(ej.y - me.y, ej.x - me.x);
+                if (Math.abs(angleDiff(ai, aj)) >= 2.084) { cautious = true; break; }
+              }
+            }
+          }
+          if (cautious) mode = 'C';
+        }
+
+        // 阶段与下一安全区
+        const stage = state.zoneStage || 1;
+        const currentZ = z;
+        let zoneFocus = null;
+        const dz0 = zoneMargin(me.x, me.y, currentZ);
+        if (dz0 < 0) {
+          const inset = insetRect(currentZ, 22);
+          zoneFocus = { kind: 'return', rect: inset, goal: clampToRect(me.x, me.y, inset), weight: 115 };
+        } else if (state.zonePhase === 'wait' && stage >= 1 && stage <= ZONES.length && typeof state.nextShrinkIn === 'number') {
+          const nextRect = rectFromGrid(ZONES[stage - 1].grid);
+          const inset = insetRect(nextRect, 24);
+          const dNext = distToRect(me.x, me.y, inset);
+          if (dNext > 1) {
+            const tNeed = dNext / TS;
+            if (state.nextShrinkIn <= tNeed + 2.5) {
+              zoneFocus = { kind: 'pre', rect: inset, goal: clampToRect(me.x, me.y, inset), weight: 100 };
+            }
+          }
+        }
+
+        // 过障/僵持状态机
+        if (crossing) {
+          if (me.hp <= 1 && !myInsideCZ) crossing = false;
+          else if (enemyInsideCZ) crossing = false;
+          else if (mySide === 0) { /* still inside strip */ }
+          else if (nearest && nearest.x < cz.x ? (mySide === -1) : (mySide === 1)) crossing = false;
+        }
+        if (!crossing && active && !myInsideCZ && mySide !== 0 && nearest && !enemyInsideCZ &&
+            anyEnemyOpposite && me.hp >= 2) {
+          const sameSideEnemy = enemies.some(e => (e.x < cz.x ? -1 : (e.x > cz.x + cz.w ? 1 : 0)) === mySide);
+          if (!sameSideEnemy) {
+            const distSep = dNear;
+            const stall = now - lastProgressTime;
+            let want = false;
+            if (nearest.ammo === 0 && distSep >= 240) want = true;
+            else if (stall > 12 && me.hp >= nearest.hp) want = true;
+            if (want) {
+              crossing = true;
+              const es = nearest.x < cz.x ? -1 : 1;
+              const gxSide = es < 0 ? Math.max(currentZ.x + 26, cz.x - 46) : Math.min(currentZ.x + currentZ.w - 26, cz.x + cz.w + 46);
+              let gy = nearest.y > currentZ.y + currentZ.h / 2 ? currentZ.y + 32 : currentZ.y + currentZ.h - 32;
+              gy = clamp(gy, currentZ.y + 26, currentZ.y + currentZ.h - 26);
+              crossingGoal = { x: gxSide, y: gy };
+            }
+          }
+        }
+        if (crossing) {
+          if (!crossingGoal) crossing = false;
+          else {
+            const es = nearest && nearest.x < cz.x ? -1 : 1;
+            if (es < 0) crossingGoal.x = Math.max(currentZ.x + 26, Math.min(cz.x - 30, crossingGoal.x));
+            else crossingGoal.x = Math.min(currentZ.x + currentZ.w - 26, Math.max(cz.x + cz.w + 30, crossingGoal.x));
+            crossingGoal.y = clamp(crossingGoal.y, currentZ.y + 26, currentZ.y + currentZ.h - 26);
+          }
+        }
+
+        // 机动目标（导航 + 权重）
+        let nav = null;
+        if (active && myInsideCZ && !crossing) {
+          // 立即出框：选最近且在圈内/安全的出口点
+          const cands = [];
+          const ym = clamp(me.y, currentZ.y + 24, currentZ.y + currentZ.h - 24);
+          const xm = clamp(me.x, currentZ.x + 24, currentZ.x + currentZ.w - 24);
+          const pushPt = (x, y) => {
+            if (insideCZ(x, y, cz)) return;
+            const mg = zoneMargin(x, y, currentZ);
+            if (mg < 8) return;
+            if (findWallRect(wi, x, y, TANK_R + 4)) return;
+            const d = Math.hypot(x - me.x, y - me.y);
+            const ed = nearest ? Math.hypot(x - nearest.x, y - nearest.y) : 300;
+            cands.push({ x, y, score: d - Math.min(ed, 400) * 0.2 });
+          };
+          pushPt(cz.x - 26, ym); pushPt(cz.x + cz.w + 26, ym);
+          pushPt(xm, cz.y - 26); pushPt(xm, cz.y + cz.h + 26);
+          let best = null, bestS = Infinity;
+          for (const c of cands) if (c.score < bestS) { bestS = c.score; best = c; }
+          const exitGoal = best || { x: cz.x - 26, y: me.y };
+          const wp = findWaypoint(wi, me, exitGoal.x, exitGoal.y,
+            { zoneRect: currentZ, zonePenalty: 60, avoidCZ: false, allowCZ: true, cz });
+          nav = { x: wp.x, y: wp.y, weight: 150, kind: 'exit' };
+        } else if (zoneFocus) {
+          const wp = findWaypoint(wi, me, zoneFocus.goal.x, zoneFocus.goal.y,
+            { zoneRect: currentZ, zonePenalty: zoneFocus.kind === 'return' ? 80 : 25, avoidCZ: active && !crossing, allowCZ: crossing, cz });
+          nav = { x: wp.x, y: wp.y, weight: zoneFocus.weight, kind: zoneFocus.kind === 'return' ? 'return' : 'pre' };
+        } else if (crossing && crossingGoal) {
+          const wp = findWaypoint(wi, me, crossingGoal.x, crossingGoal.y,
+            { zoneRect: currentZ, zonePenalty: 45, avoidCZ: false, allowCZ: true, cz });
+          nav = { x: wp.x, y: wp.y, weight: 135, kind: 'cross' };
+        } else if (mode === 'S' && nearest) {
+          const refuge = chooseRefuge(
+            { wallIdx: wi, cz, active }, me, currentZ, nearest, active);
+          const wp = findWaypoint(wi, me, refuge.x, refuge.y,
+            { zoneRect: currentZ, zonePenalty: 40, avoidCZ: active, allowCZ: false, cz });
+          nav = { x: wp.x, y: wp.y, weight: 65, kind: 'refuge' };
+        } else if (nearest && !enemyInsideCZ) {
+          const sep = active && mySide !== 0 && (nearest.x < cz.x ? -1 : (nearest.x > cz.x + cz.w ? 1 : 0)) !== 0 &&
+                      ((nearest.x < cz.x ? -1 : 1) !== mySide);
+          if (!sep && !lineClearWalls(wi, me.x, me.y, nearest.x, nearest.y)) {
+            const wp = findWaypoint(wi, me, nearest.x, nearest.y,
+              { zoneRect: currentZ, zonePenalty: 30, avoidCZ: active, allowCZ: false, cz });
+            nav = { x: wp.x, y: wp.y, weight: 55, kind: 'flank' };
+          }
+        }
+
+        // 候选移动方向评分（32 方向 + 条件允许的停止）
+        const ANGLES = 32, STEP_A = TAU / ANGLES;
+        const looks = [0.15, 0.30, 0.45, 0.60];
+        const candScores = new Float64Array(ANGLES);
+        const candMinD = new Float64Array(ANGLES);
+        const candValid = new Uint8Array(ANGLES);
+        let bestScore = -Infinity, bestAngle = null, bestMinD = -1, bestIdx = -1;
+
+        const evalDir = (angle, isStop) => {
+          const ux = isStop ? 0 : Math.cos(angle), uy = isStop ? 0 : Math.sin(angle);
+          const vx = ux * TS, vy = uy * TS;
+          if (!isStop) {
+            for (let li = 0; li < looks.length; li++) {
+              const t = looks[li];
+              const px = me.x + vx * t, py = me.y + vy * t;
+              if (!inArena(px, py, TANK_R + 2) || findWallRect(wi, px, py, TANK_R + 2)) return { valid: false };
+            }
+          }
+          const endX = me.x + vx * 0.6, endY = me.y + vy * 0.6;
+          if (!inArena(endX, endY, TANK_R + 2)) return { valid: false };
+
+          // 子弹最小间距（0.7 s 内，所有子弹）
+          let minD2 = Infinity;
+          for (let bi = 0; bi < bulletData.length; bi++) {
+            const pts = bulletData[bi].pts;
+            const np = pts.length >> 1;
+            for (let p = 0; p < np; p++) {
+              const t = (p + 1) * SUB_DT;
+              if (t > 0.7 + 1e-9) break;
+              // 引擎每 tick 先整体移动再推进子弹：按 tick 取离散位移后的自车位置
+              const kk = Math.max(1, Math.min(36, Math.ceil(t / TICK_DT - 1e-9)));
+              const st = Math.min(0.6, kk * TICK_DT);
+              const sx = me.x + vx * st, sy = me.y + vy * st;
+              const dx = pts[p * 2] - sx, dy = pts[p * 2 + 1] - sy;
+              const d2 = dx * dx + dy * dy;
+              if (d2 < minD2) minD2 = d2;
+            }
+          }
+          const minD = minD2 === Infinity ? 999 : Math.sqrt(minD2);
+
+          let s = 0;
+          const dzEnd = zoneMargin(endX, endY, currentZ);
+          if (zoneFocus) {
+            const dEnd = distToRect(endX, endY, zoneFocus.rect);
+            const dNow = distToRect(me.x, me.y, zoneFocus.rect);
+            if (dNow <= 1) s += 30;
+            else s += 120 * clamp((dNow - dEnd) / (TS * 0.6), -1, 1);
+            if (dEnd <= 1) s += 30;
+            if (dzEnd < 0) s -= 40;
+          } else {
+            if (dzEnd < 0) s -= 170;
+            else s += 25 * clamp((dzEnd - 22) / 40, -1, 1);
+          }
+          if (nav) {
+            const na = Math.atan2(nav.y - me.y, nav.x - me.x);
+            s += nav.weight * Math.cos(angleDiff(angle, na));
+          }
+          if (nearest) {
+            const dNowN = dNear, dEndN = Math.hypot(endX - nearest.x, endY - nearest.y);
+            if (dNowN < 180) s += 40 * clamp((dEndN - dNowN) / 60, -1, 1);
+            else if (dNowN > 320) s += 40 * clamp((dNowN - dEndN) / 60, -1, 1);
+            const theta = Math.atan2(nearest.y - me.y, nearest.x - me.x);
+            const sepNow = active && mySide !== 0 && !insideCZ(nearest.x, nearest.y, cz) &&
+              ((nearest.x < cz.x) ? -1 : (nearest.x > cz.x + cz.w ? 1 : 0)) !== mySide;
+            if (!sepNow && dNowN <= 360) s += 14 * Math.abs(Math.sin(angleDiff(angle, theta)));
+          }
+          if (active) {
+            if (insideCZ(endX, endY, cz)) s += crossing ? -8 : -110;
+            else {
+              if (enemyInsideCZ) s += 35;
+              const sepNow = mySide !== 0 && anyEnemyOpposite;
+              if (sepNow) s += 6;
+            }
+          }
+          const clrEnd = clearanceAt(wi, endX, endY);
+          if (clrEnd < 30) s -= (30 - clrEnd) * 2.2;
+          else s += Math.min(12, (clrEnd - 30) * 0.35);
+          const esc = escapeCount(wi, endX, endY, currentZ, TS);
+          if (esc <= 0) s -= 120;
+          else if (esc === 1) s -= 85;
+          else if (esc === 2) s -= 18;
+          else s += Math.min(10, (esc - 2) * 3);
+          if (!isStop && lastMoveAngle !== null) s += 12 * Math.cos(angleDiff(angle, lastMoveAngle));
+          if (isStop && lastMoveAngle === null) s += 8;
+
+          if (minD <= 19) s -= 600;
+          else if (minD < 25) s = s - 300 + (minD - 25) * 30;
+          else if (minD < 40) s += -300 + (minD - 25) * 30;
+          else s += 150;
+          return { valid: true, score: s, minD, endX, endY };
+        };
+
+        const results = [];
+        for (let k = 0; k < ANGLES; k++) {
+          const a = k * STEP_A;
+          const r = evalDir(a, false);
+          if (r.valid) {
+            results.push({ angle: a, score: r.score, minD: r.minD, valid: true });
+            candScores[k] = r.score; candMinD[k] = r.minD; candValid[k] = 1;
+          } else {
+            results.push({ angle: a, score: -Infinity, minD: 0, valid: false });
+            candScores[k] = -Infinity; candMinD[k] = 0; candValid[k] = 0;
+          }
+        }
+
+        // 停止候选（仅满足全部停止条件时参与；规避/回圈/预占位/过障/出框时不允许）
+        let stopRes = null;
+        const stopAllowed = !urgent && !zoneFocus && !nav && !crossing && !myInsideCZ &&
+          dz0 >= 22 && clearanceMe >= 30 && nearest !== null;
+        if (stopAllowed) {
+          const r = evalDir(0, true);
+          if (r.valid && r.minD > 40) {
+            stopRes = { angle: null, score: r.score, minD: r.minD, valid: true };
+          }
+        }
+
+        // 选择方向
+        if (urgent) {
+          let anySafe = false;
+          for (let k = 0; k < ANGLES; k++) if (candValid[k] && candMinD[k] >= 25) { anySafe = true; break; }
+          if (anySafe) {
+            bestScore = -Infinity; bestIdx = -1;
+            for (let k = 0; k < ANGLES; k++) {
+              if (candValid[k] && candMinD[k] >= 25 && candScores[k] > bestScore) {
+                bestScore = candScores[k]; bestIdx = k;
+              }
+            }
+            bestAngle = bestIdx >= 0 ? bestIdx * STEP_A : null;
+          } else {
+            bestMinD = -1; bestScore = -Infinity; bestIdx = -1;
+            for (let k = 0; k < ANGLES; k++) {
+              if (!candValid[k]) continue;
+              if (candMinD[k] > bestMinD || (candMinD[k] === bestMinD && candScores[k] > bestScore)) {
+                bestMinD = candMinD[k]; bestScore = candScores[k]; bestIdx = k;
+              }
+            }
+            bestAngle = bestIdx >= 0 ? bestIdx * STEP_A : null;
+          }
+        } else {
+          let bestAny = -Infinity, bestK = -1;
+          for (let k = 0; k < ANGLES; k++) {
+            if (candValid[k] && candScores[k] > bestAny) { bestAny = candScores[k]; bestK = k; }
+          }
+          if (stopRes && (bestK < 0 || stopRes.score > bestAny)) {
+            bestAngle = null;
+          } else if (bestK >= 0) {
+            let pick = bestK;
+            if (lastMoveAngle !== null) {
+              const lk = ((Math.round(lastMoveAngle / STEP_A) % ANGLES) + ANGLES) % ANGLES;
+              if (candValid[lk] && bestAny - candScores[lk] < 8) pick = lk;
+            }
+            bestAngle = pick * STEP_A;
+          } else {
+            bestAngle = null;
+          }
+        }
+        const moveAngle = bestAngle;
+        lastMoveAngle = moveAngle;
+
+        // 计划移动后的车体位置（引擎同 tick 先移动、后开火与推进子弹）
+        const mvx = moveAngle === null ? 0 : Math.cos(moveAngle) * TS;
+        const mvy = moveAngle === null ? 0 : Math.sin(moveAngle) * TS;
+        const shotMe = { id: me.id, x: me.x + mvx * TICK_DT, y: me.y + mvy * TICK_DT };
+        const shotInsideCZ = insideCZ(shotMe.x, shotMe.y, cz);
+        const shotClearance = clearanceAt(wi, shotMe.x, shotMe.y);
+        const selfAt = (t) => {
+          const k = Math.max(1, Math.min(36, Math.ceil(t / TICK_DT - 1e-9)));
+          const st = Math.min(0.6, k * TICK_DT);
+          return [me.x + mvx * st, me.y + mvy * st];
+        };
+
+        // 射击决策
+        let aim = primary ? Math.atan2(primary.y - me.y, primary.x - me.x) : (moveAngle === null ? me.angle : moveAngle);
+        let fire = false;
+
+        const hasKillTarget = enemies.some(e => e.hp === 1);
+        const canShoot = me.ammo > 0 && enemies.length > 0 &&
+          (me.ammo > 1 || hasKillTarget) && (now - lastFireTime >= FIRE_COOLDOWN + 0.02 - 1e-9);
+        if (canShoot) {
+          // 门控：贴墙、屏障内、己方弹危险、同帧同灭守卫
+          let gate = true;
+          if (active && shotInsideCZ && !enemyInsideCZ) gate = false;
+          if (mode === 'S' && me.ammo <= 1 && !hasKillTarget) gate = false;
+
+          // 己方在飞弹：0.8 s 内进入计划轨迹 25 px 内 → 停火
+          let ownDanger = false;
+          for (let bi = 0; bi < bulletData.length && !ownDanger; bi++) {
+            if (bulletData[bi].ownerId !== me.id) continue;
+            const pts = bulletData[bi].pts;
+            const np = pts.length >> 1;
+            for (let p = 0; p < np; p++) {
+              const t = (p + 1) * SUB_DT;
+              if (t > 0.8 + 1e-9) break;
+              const sp = selfAt(t);
+              const dx = pts[p * 2] - sp[0], dy = pts[p * 2 + 1] - sp[1];
+              if (dx * dx + dy * dy <= 25 * 25) { ownDanger = true; break; }
+            }
+          }
+          if (ownDanger) gate = false;
+
+          // hp==1：检查本 tick 内敌方子弹是否会在新位置命中；并确认计划位置在圈内
+          const postX = me.x + mvx * TICK_DT, postY = me.y + mvy * TICK_DT;
+          if (me.hp === 1) {
+            if (zoneMargin(postX, postY, z) < 0) gate = false;
+            if (gate) {
+              let lethal = false;
+              for (let bi = 0; bi < bulletData.length && !lethal; bi++) {
+                if (bulletData[bi].ownerId === me.id) continue;
+                const pts = bulletData[bi].pts;
+                const np = pts.length >> 1;
+                for (let p = 0; p < 2 && p < np; p++) {
+                  const dx = pts[p * 2] - postX, dy = pts[p * 2 + 1] - postY;
+                  if (dx * dx + dy * dy <= HIT_R2) { lethal = true; break; }
+                }
+              }
+              if (lethal) gate = false;
+            }
+          }
+
+          if (gate) {
+            const simShot = {
+              W: sim.W, H: sim.H, wallIdx: wi, centerRects, cz, active, bs: BS,
+              bouncesInit: BOUNCES, lifetime: BULLET_LIFETIME, immuneTime: IMMUNE_TIME,
+              meId: me.id, me: shotMe,
+              tanks: state.tanks.map(t => t.id === me.id
+                ? { id: t.id, x: shotMe.x, y: shotMe.y, alive: true }
+                : t)
+            };
+            const rankMap = new Map();
+            const ordered = enemies.slice().sort((a, b) => {
+              if (a.hp !== b.hp) return a.hp - b.hp;
+              const da = Math.hypot(a.x - me.x, a.y - me.y), db = Math.hypot(b.x - me.x, b.y - me.y);
+              if (Math.abs(da - db) > 1e-6) return da - db;
+              return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+            });
+            for (let i = 0; i < ordered.length; i++) rankMap.set(ordered[i].id, i);
+            const pinnedCache = new Map();
+            const targetPinned = (tk) => {
+              if (pinnedCache.has(tk.id)) return pinnedCache.get(tk.id);
+              const esc = escapeCount(wi, tk.x, tk.y, z, TS);
+              const val = esc <= 1 || clearanceAt(wi, tk.x, tk.y) < 20;
+              pinnedCache.set(tk.id, val);
+              return val;
+            };
+            const consider = (cand) => {
+              const tk = cand.tank;
+              if (cand.hit.hitId === me.id || !tk || !tk.alive) return null;
+              const limit = (tk.hp === 1 || targetPinned(tk)) ? 2.5 : 2.0;
+              if (cand.hit.t > limit + 1e-9) return null;
+              const b = cand.hit.bouncesUsed;
+              if (b > 1 && !(tk.hp === 1 && b <= 2)) return null;
+              if (me.ammo === 1 && tk.hp > 1) return null;
+              if (active && shotInsideCZ) {
+                if (!insideCZ(tk.x, tk.y, cz) || cand.hit.t > 0.8 + 1e-9) return null;
+              }
+              if (shotClearance < 30 && b > 0) return null;
+              if (shotClearance < 20 && tk.hp > 1) return null;
+              return {
+                angle: cand.angle, t: cand.hit.t, bounces: b, absOffset: cand.absOffset,
+                rank: rankMap.has(tk.id) ? rankMap.get(tk.id) : 99,
+                isKill: tk.hp === 1, targetId: tk.id, tank: tk
+              };
+            };
+            const betterCand = (a, b) => {
+              if (!b) return true;
+              if (a.isKill !== b.isKill) return a.isKill;
+              if (Math.abs(a.t - b.t) > 1e-9) return a.t < b.t;
+              if (a.bounces !== b.bounces) return a.bounces < b.bounces;
+              if (Math.abs(a.absOffset - b.absOffset) > 1e-6) return a.absOffset < b.absOffset;
+              if (a.rank !== b.rank) return a.rank < b.rank;
+              return a.angle < b.angle;
+            };
+            const safeBySelf = (a) => {
+              const sx = shotMe.x + Math.cos(a) * MUZZLE, sy = shotMe.y + Math.sin(a) * MUZZLE;
+              let unsafe = false;
+              runBullet(simShot, sx, sy, Math.cos(a) * BS, Math.sin(a) * BS, BOUNCES, 0, 1.2, false, (x, y, t) => {
+                const sp = selfAt(t);
+                const dx = x - sp[0], dy = y - sp[1];
+                if (dx * dx + dy * dy <= 25 * 25) { unsafe = true; return false; }
+                return true;
+              });
+              return !unsafe;
+            };
+            const pickFromList = (list) => {
+              list.sort((a, b) => (betterCand(a, b) ? -1 : (betterCand(b, a) ? 1 : 0)));
+              for (let i = 0; i < list.length && i < 24; i++) {
+                if (safeBySelf(list[i].angle)) return list[i];
+              }
+              return null;
+            };
+
+            let accepted = null;
+            // 直接扫描：以每个目标的方位为中心 ±0.45 rad
+            const direct = [];
+            for (let ti = 0; ti < ordered.length && ti < 3; ti++) {
+              const tk = ordered[ti];
+              const tx = tk.x, ty = tk.y;
+              const bearing = Math.atan2(ty - me.y, tx - me.x);
+              const drift = Math.hypot(tx - me.x, ty - me.y);
+              const stepA = Math.min(0.03, Math.atan((0.7 * HIT_R) / Math.max(80, drift)));
+              const nSteps = Math.ceil(0.45 / stepA);
+              for (let j = -nSteps; j <= nSteps; j++) {
+                const a = bearing + j * stepA;
+                const hit = traceShotAngle(simShot, a, 2.5);
+                if (!hit) continue;
+                const tkHit = state.tanks.find(t => t.id === hit.hitId);
+                const c = consider({ angle: a, hit, absOffset: Math.abs(j * stepA), tank: tkHit });
+                if (c) direct.push(c);
+              }
+            }
+            accepted = direct.length ? pickFromList(direct) : null;
+
+            // 反弹解搜索：仅无直射解、目标在有效射程内且时间片允许时（节流以控耗时）
+            if (!accepted && dNear <= 560 && (tick - lastBankTick >= 10) && !(active && shotInsideCZ)) {
+              lastBankTick = tick;
+              const bank = [];
+              const BN = 90;
+              const bankTime = hasKillTarget ? 2.0 : 1.6;
+              for (let k = 0; k < BN; k++) {
+                const a = k * TAU / BN;
+                const hit = traceShotAngle(simShot, a, bankTime);
+                if (!hit) continue;
+                const tkHit = state.tanks.find(t => t.id === hit.hitId);
+                const c = consider({ angle: a, hit, absOffset: Math.abs(angleDiff(a, primary ? Math.atan2(primary.y - me.y, primary.x - me.x) : a)), tank: tkHit });
+                if (c && c.bounces >= 1) bank.push(c);
+              }
+              if (bank.length) accepted = pickFromList(bank);
+            }
+
+            if (accepted) {
+              aim = accepted.angle;
+              fire = true;
+              lastFireTime = now;
+              lastFireTick = tick;
+            }
+          }
+        }
+
+        return { moveAngle, aim, fire };
+      }
+
+      return { decide };
+    }
+  });
+})(typeof window !== 'undefined' ? window : globalThis);

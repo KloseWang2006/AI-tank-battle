@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>坦克大战 · 碎石广场</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="layout">
+  <aside class="panel" id="panelLeft">
+    <label class="picker"><span>左侧选手</span><select id="leftSelect"></select></label>
+  </aside>
+  <main class="arena-col">
+    <div class="topbar">
+      <div class="stage-title">AI坦克大战 · <b>碎石广场</b></div>
+      <div class="clocks">
+        <span>对局时间 <b id="clock">0分00秒</b></span>
+        <span class="shrink"><b id="shrinkClock">第 1 阶段 · 12秒后缩圈</b></span>
+      </div>
+    </div>
+    <div class="canvas-wrap">
+      <canvas id="canvas"></canvas>
+      <div class="start-overlay" id="startOverlay">
+        <div class="start-card">
+          <div class="start-kicker">AI 坦克大战 · 碎石广场</div>
+          <h2>准备就绪</h2>
+          <p class="start-matchup" id="startMatchup"></p>
+          <button class="start-btn" id="startBtn" type="button">开始游戏</button>
+          <p class="start-tip">WASD / 方向键移动 · 空格 或 鼠标左键 开火 · R 重开 · P 暂停</p>
+        </div>
+      </div>
+      <div class="result-overlay" id="resultOverlay" hidden>
+        <div class="result-card">
+          <div class="result-kicker">对局结束</div>
+          <h2 id="resultTitle"></h2>
+          <div id="resultBody"></div>
+        </div>
+      </div>
+    </div>
+    <div class="footer">
+      <span>WASD / 方向键 8 方向移动 · 空格 / 鼠标左键 开火 · R 重开 · P 暂停</span>
+      <details class="rules">
+        <summary>对战规则与操作说明</summary>
+        <div class="rules-body">
+          <p><b>操作</b>：打开页面后点击画面中央的「开始游戏」进入对局；WASD / 方向键控制 8 方向移动并决定炮口朝向（含四个斜向）；空格 或 鼠标左键（按住可连发）射击；R 重开；P 暂停。URL 支持 <code>?agents=human,ai&amp;seed=20261224</code> 指定阵容与种子。</p>
+          <p><b>胜负</b>：双方初始 3 HP，子弹命中扣 1 HP（<b>反弹后命中发射者自身同样扣血</b>），归零即淘汰，最后存活者胜。</p>
+          <p><b>弹药</b>：上限 5 发，发射消耗 1 发，每 1.2 秒自动装填 1 发至上限。</p>
+          <p><b>弹射</b>：子弹撞墙体、场地边界，以及激活后的虚空屏障（由内向外）均镜面反弹，最多 3 次；命中坦克即消失。</p>
+          <p><b>虚空屏障（中心黄框）</b>：坦克始终可自由进出通行。<b>毒圈完成 2 次收缩后（第 3 阶段起）屏障起效</b>：外部子弹可射入内部，但内部子弹无法穿出，撞边界即反弹；此前黄框仅为区域标识，不阻挡子弹。</p>
+          <p><b>缩圈</b>：开局全图可活动；4 阶段吃鸡式缩圈，每阶段等待 12 秒后用 10 秒缩至下一安全区并保持，区外每 1.5 秒扣 1 HP。</p>
+          <p><b>Hy4.1 flash（默认对手）</b>：360° 自由移动与瞄准；开火前用与引擎同构的弹道仿真校验，只发射「无反弹直线命中对手且绝不伤及自身」的弹道，并主动规避子弹（含自己的弹）、墙体与安全区边界。</p>
+        </div>
+      </details>
+    </div>
+  </main>
+  <aside class="panel" id="panelRight">
+    <label class="picker"><span>右侧选手</span><select id="rightSelect"></select></label>
+  </aside>
+</div>
+
+<script src="src/config.js"></script>
+<script src="src/controller.js"></script>
+<script src="src/engine.js"></script>
+<script src="src/renderer.js"></script>
+<script src="controllers/dummy-bot.js"></script>
+<script src="controllers/Hy4.1 flash.js"></script>
+<script src="controllers/Kimi-K3.js"></script>
+<script src="controllers/DeepSeek-V4.1-Flash.js"></script>
+<script src="controllers/minimax-m4.js"></script>
+<script>
+(function () {
+  'use strict';
+  const TA = window.TankArena;
+  const params = new URLSearchParams(location.search);
+  const roster = (params.get('agents') || TA.CONFIG.defaultRoster.join(',')).split(',').map(s => s.trim()).filter(Boolean);
+  const seed = Number(params.get('seed')) || TA.CONFIG.defaultSeed;
+
+  const engine = new TA.Engine({ roster, seed });
+  const renderer = new TA.Renderer(document.getElementById('canvas'));
+  const hud = new TA.HUD(engine);
+  hud.buildPanels();
+  TA.currentEngine = engine;
+
+  // 左右选手选择：切换后重建对局并同步更新界面名称
+  const leftSelect = document.getElementById('leftSelect');
+  const rightSelect = document.getElementById('rightSelect');
+  function fillSelectors() {
+    const list = TA.listControllers();
+    for (const sel of [leftSelect, rightSelect]) {
+      sel.innerHTML = '';
+      for (const def of list) {
+        const opt = document.createElement('option');
+        opt.value = def.id;
+        opt.textContent = def.name || def.id;
+        sel.appendChild(opt);
+      }
+    }
+    leftSelect.value = engine.tanks[0] ? engine.tanks[0].id : (roster[0] || 'human');
+    rightSelect.value = engine.tanks[1] ? engine.tanks[1].id : (roster[1] || 'ai');
+  }
+  const currentRoster = () => [leftSelect.value, rightSelect.value].filter(Boolean);
+  function applyRoster() {
+    engine.reset(currentRoster(), seed);
+    hud.buildPanels();
+    hud.update();
+    updateMatchup();
+  }
+  leftSelect.addEventListener('change', applyRoster);
+  rightSelect.addEventListener('change', applyRoster);
+  fillSelectors();
+
+  const FIXED = 1 / TA.CONFIG.tickRate;
+  let acc = 0, last = performance.now();
+  let started = false;
+  let paused = false;
+
+  // 开始界面：加载后先停在开始画面，点击画面中央「开始游戏」后才运行对局
+  const startOverlay = document.getElementById('startOverlay');
+  const startBtn = document.getElementById('startBtn');
+  const startMatchup = document.getElementById('startMatchup');
+  function updateMatchup() {
+    const [a, b] = engine.tanks;
+    if (startMatchup) startMatchup.textContent = (a && b) ? `${a.name}  VS  ${b.name}` : '';
+  }
+  function startGame() {
+    started = true;
+    paused = false;
+    acc = 0;
+    last = performance.now();
+    startOverlay.hidden = true;
+    if (startBtn && startBtn.blur) startBtn.blur();
+  }
+  startBtn.addEventListener('click', startGame);
+  updateMatchup();
+
+  function loop(now) {
+    const dt = Math.min(0.1, (now - last) / 1000);
+    last = now;
+    if (started && !paused) {
+      acc += dt;
+      while (acc >= FIXED) { engine.step(FIXED); acc -= FIXED; }
+    } else {
+      acc = 0;
+    }
+    renderer.render(engine);
+    hud.update();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  window.addEventListener('keydown', e => {
+    if (e.code === 'KeyR') {
+      engine.reset(currentRoster(), seed);
+      hud.buildPanels();
+      hud.update();
+      paused = false;
+      if (started) { acc = 0; last = performance.now(); }
+    }
+    if (e.code === 'KeyP' && started) paused = !paused;
+  });
+
+  // 对外控制接口：供外部 Agent / 控制台动态接入参赛
+  TA.start = function (opts = {}) {
+    const nextRoster = opts.roster || currentRoster();
+    const nextSeed = opts.seed ?? seed;
+    engine.reset(nextRoster, nextSeed);
+    fillSelectors();
+    hud.buildPanels();
+    hud.update();
+    updateMatchup();
+    startGame();
+    return engine;
+  };
+  TA.getState = function () { return engine.snapshotFor(engine.tanks[0]); };
+  TA.getEngine = function () { return engine; };
+  TA.pause = function () { paused = true; };
+  TA.resume = function () { if (!started) startGame(); paused = false; };
+})();
+</script>
+</body>
+</html>

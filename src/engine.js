@@ -1,0 +1,443 @@
+(function (root) {
+  'use strict';
+  const TA = root.TankArena = root.TankArena || {};
+  const CFG = TA.CONFIG;
+
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      let t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+  const clamp = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
+
+  const WALL_RECTS = CFG.walls.map(w => {
+    const h = CFG.wallThick / 2;
+    return w.y1 === w.y2
+      ? { x1: Math.min(w.x1, w.x2), y1: w.y1 - h, x2: Math.max(w.x1, w.x2), y2: w.y1 + h }
+      : { x1: w.x1 - h, y1: Math.min(w.y1, w.y2), x2: w.x1 + h, y2: Math.max(w.y1, w.y2) };
+  });
+
+  // 中心黄色虚线框的四条边：仅对子弹生效，等同于墙体
+  const CZ = CFG.centerZone;
+  const CZ_HALF = CZ.borderThick / 2;
+  const CENTER_BORDER_RECTS = [
+    { x1: CZ.x, y1: CZ.y - CZ_HALF, x2: CZ.x + CZ.w, y2: CZ.y + CZ_HALF, side: 'top' },
+    { x1: CZ.x, y1: CZ.y + CZ.h - CZ_HALF, x2: CZ.x + CZ.w, y2: CZ.y + CZ.h + CZ_HALF, side: 'bottom' },
+    { x1: CZ.x - CZ_HALF, y1: CZ.y, x2: CZ.x + CZ_HALF, y2: CZ.y + CZ.h, side: 'left' },
+    { x1: CZ.x + CZ.w - CZ_HALF, y1: CZ.y, x2: CZ.x + CZ.w + CZ_HALF, y2: CZ.y + CZ.h, side: 'right' }
+  ];
+
+  function pushOutOfRect(body, rect, r) {
+    const nx = clamp(body.x, rect.x1, rect.x2);
+    const ny = clamp(body.y, rect.y1, rect.y2);
+    let dx = body.x - nx, dy = body.y - ny;
+    const d = Math.hypot(dx, dy);
+    if (d < 1e-6) {
+      const dl = body.x - rect.x1, dr = rect.x2 - body.x;
+      const dt = body.y - rect.y1, db = rect.y2 - body.y;
+      const m = Math.min(dl, dr, dt, db);
+      if (m === dl) { body.x = rect.x1 - r - 0.5; return { nx: -1, ny: 0 }; }
+      if (m === dr) { body.x = rect.x2 + r + 0.5; return { nx: 1, ny: 0 }; }
+      if (m === dt) { body.y = rect.y1 - r - 0.5; return { nx: 0, ny: -1 }; }
+      body.y = rect.y2 + r + 0.5; return { nx: 0, ny: 1 };
+    }
+    const ux = dx / d, uy = dy / d;
+    body.x = nx + ux * (r + 0.5);
+    body.y = ny + uy * (r + 0.5);
+    return { nx: ux, ny: uy };
+  }
+
+  function circleRectHit(cx, cy, r, rect) {
+    const nx = clamp(cx, rect.x1, rect.x2);
+    const ny = clamp(cy, rect.y1, rect.y2);
+    const dx = cx - nx, dy = cy - ny;
+    return dx * dx + dy * dy < r * r;
+  }
+
+  // 8 方向量化：吸附到最近的 45° 倍数
+  const quantizeAngle = a => Math.round(a / (Math.PI / 4)) * (Math.PI / 4);
+
+  class Engine {
+    constructor(opts = {}) {
+      this.seed = opts.seed ?? CFG.defaultSeed;
+      this.roster = (opts.roster || CFG.defaultRoster).slice();
+      this.onEvent = opts.onEvent || (() => {});
+      this.reset(this.roster, this.seed);
+    }
+
+    reset(roster, seed) {
+      if (roster) this.roster = roster.slice();
+      if (seed !== undefined) this.seed = seed;
+      this.rng = mulberry32(this.seed);
+      this.tick = 0;
+      this.time = 0;
+      this.phase = 'running';
+      this.winner = null;
+      this.result = null;
+      this.tanks = [];
+      this.bullets = [];
+      this.effects = [];
+      this.nextBulletId = 1;
+      this.zoneState = this.computeZoneState(0);
+      this.safeZone = this.zoneState.rect;
+
+      this.roster.forEach((id, idx) => {
+        const def = TA.getController(id);
+        if (!def) return;
+        const p = CFG.spawnPoints[idx % CFG.spawnPoints.length];
+        let ctrl;
+        try {
+          ctrl = def.create({ rng: this.rng, config: CFG, id });
+        } catch (err) {
+          this.onEvent('controllerError', { id, error: err });
+          ctrl = null;
+        }
+        this.tanks.push({
+          id, name: def.name || id, color: def.color || '#ffffff',
+          movementMode: def.movementMode || 'free',
+          x: p.x, y: p.y, angle: idx === 0 ? 0 : Math.PI,
+          hp: CFG.maxHp, maxHp: CFG.maxHp,
+          ammo: CFG.maxAmmo, maxAmmo: CFG.maxAmmo,
+          reloadTimer: 0, fireTimer: 0, zoneTimer: 0,
+          alive: true, hits: 0, kills: 0, shots: 0, selfHits: 0, zoneDamage: 0, damageTaken: 0,
+          controller: ctrl
+        });
+      });
+      this.onEvent('reset', { tanks: this.tanks });
+      return this;
+    }
+
+    computeZoneState(time) {
+      const zones = CFG.safeZones;
+      let cur = TA.gridToRect(CFG.initialZoneGrid);
+      let t = time;
+      for (let i = 0; i < zones.length; i++) {
+        const z = zones[i];
+        const target = TA.gridToRect(z.grid);
+        if (t < z.wait) {
+          return { rect: cur, phase: 'wait', stage: i + 1,
+            nextShrinkIn: z.wait - t, shrinkRemaining: z.shrink, target };
+        }
+        t -= z.wait;
+        if (t < z.shrink) {
+          const p = t / z.shrink;
+          return {
+            rect: {
+              x: cur.x + (target.x - cur.x) * p,
+              y: cur.y + (target.y - cur.y) * p,
+              w: cur.w + (target.w - cur.w) * p,
+              h: cur.h + (target.h - cur.h) * p
+            },
+            phase: 'shrink', stage: i + 1, nextShrinkIn: 0,
+            shrinkRemaining: z.shrink - t, target
+          };
+        }
+        t -= z.shrink;
+        cur = target;
+      }
+      return { rect: cur, phase: 'hold', stage: zones.length,
+        nextShrinkIn: 0, shrinkRemaining: 0, target: cur };
+    }
+
+    computeSafeZone(time) {
+      return this.computeZoneState(time).rect;
+    }
+
+    snapshotFor(tank) {
+      return {
+        tick: this.tick,
+        time: this.time,
+        arena: { width: CFG.arenaWidth, height: CFG.arenaHeight },
+        walls: CFG.walls.map(w => ({ x1: w.x1, y1: w.y1, x2: w.x2, y2: w.y2 })),
+        safeZone: { ...this.safeZone },
+        centerZone: { x: CZ.x, y: CZ.y, w: CZ.w, h: CZ.h },
+        centerBarrierActive: this.zoneBarrierActive(),
+        zonePhase: this.zoneState.phase,
+        zoneStage: this.zoneState.stage,
+        nextShrinkIn: this.zoneState.nextShrinkIn,
+        self: {
+          id: tank.id, x: tank.x, y: tank.y, angle: tank.angle,
+          hp: tank.hp, maxHp: tank.maxHp, ammo: tank.ammo, maxAmmo: tank.maxAmmo,
+          reloadProgress: tank.ammo >= tank.maxAmmo ? 1 : tank.reloadTimer / CFG.reloadInterval,
+          alive: tank.alive
+        },
+        tanks: this.tanks.map(t => ({
+          id: t.id, x: t.x, y: t.y, angle: t.angle, hp: t.hp, ammo: t.ammo, alive: t.alive
+        })),
+        bullets: this.bullets.map(b => ({
+          id: b.id, ownerId: b.ownerId, x: b.x, y: b.y, vx: b.vx, vy: b.vy,
+          bouncesLeft: b.bouncesLeft
+        })),
+        config: {
+          tankSpeed: CFG.tankSpeed, bulletSpeed: CFG.bulletSpeed,
+          bulletBounces: CFG.bulletBounces, maxHp: CFG.maxHp,
+          maxAmmo: CFG.maxAmmo, reloadInterval: CFG.reloadInterval
+        }
+      };
+    }
+
+    emitEffect(type, x, y, color) {
+      this.effects.push({ type, x, y, color, age: 0, life: type === 'death' ? 0.65 : 0.3 });
+    }
+
+    damage(tank, amount, attacker, source) {
+      if (!tank.alive) return;
+      tank.hp = Math.max(0, tank.hp - amount);
+      tank.damageTaken += amount;
+      if (source === 'zone') tank.zoneDamage += amount;
+      if (attacker) {
+        attacker.hits += 1;
+        if (attacker === tank) tank.selfHits += 1;
+        if (tank.hp === 0) attacker.kills += 1;
+      }
+      this.emitEffect('hit', tank.x, tank.y, tank.color);
+      if (tank.hp === 0) {
+        tank.alive = false;
+        this.emitEffect('death', tank.x, tank.y, tank.color);
+        this.onEvent('death', { tank });
+      }
+    }
+
+    fire(tank) {
+      const b = {
+        id: this.nextBulletId++,
+        ownerId: tank.id,
+        x: tank.x + Math.cos(tank.angle) * (CFG.tankRadius + 8),
+        y: tank.y + Math.sin(tank.angle) * (CFG.tankRadius + 8),
+        vx: Math.cos(tank.angle) * CFG.bulletSpeed,
+        vy: Math.sin(tank.angle) * CFG.bulletSpeed,
+        bouncesLeft: CFG.bulletBounces,
+        bounceImmune: 0,
+        life: 0,
+        color: tank.color
+      };
+      this.bullets.push(b);
+      tank.ammo -= 1;
+      tank.fireTimer = CFG.fireCooldown;
+      tank.shots += 1;
+      this.emitEffect('muzzle', b.x, b.y, tank.color);
+    }
+
+    step(dt = 1 / CFG.tickRate) {
+      if (this.phase !== 'running') {
+        this.updateEffects(dt);
+        return;
+      }
+      this.tick += 1;
+      this.time += dt;
+      this.zoneState = this.computeZoneState(this.time);
+      this.safeZone = this.zoneState.rect;
+
+      // 1. 控制器决策与坦克移动/装填/射击
+      for (const tank of this.tanks) {
+        if (!tank.alive || !tank.controller) continue;
+        let action;
+        try {
+          action = TA.normalizeAction(tank.controller.decide(this.snapshotFor(tank)));
+        } catch (err) {
+          this.onEvent('controllerError', { id: tank.id, error: err });
+          action = { move: null, moveAngle: null, aim: null, fire: false };
+        }
+        const is8 = tank.movementMode === '8dir';
+        let moveAngle = action.moveAngle;
+        if (moveAngle !== null) {
+          if (is8) moveAngle = quantizeAngle(moveAngle);
+          tank.x += Math.cos(moveAngle) * CFG.tankSpeed * dt;
+          tank.y += Math.sin(moveAngle) * CFG.tankSpeed * dt;
+          this.resolveTankWalls(tank);
+        }
+        if (action.aim !== null) tank.angle = is8 ? quantizeAngle(action.aim) : action.aim;
+        else if (moveAngle !== null) tank.angle = moveAngle;
+
+        tank.fireTimer = Math.max(0, tank.fireTimer - dt);
+        if (tank.ammo < tank.maxAmmo) {
+          tank.reloadTimer += dt;
+          while (tank.reloadTimer + 1e-9 >= CFG.reloadInterval && tank.ammo < tank.maxAmmo) {
+            tank.reloadTimer -= CFG.reloadInterval;
+            tank.ammo += 1;
+          }
+        } else {
+          tank.reloadTimer = 0;
+        }
+        if (action.fire && tank.fireTimer <= 0 && tank.ammo > 0) this.fire(tank);
+      }
+
+      // 坦克间软分离
+      for (let i = 0; i < this.tanks.length; i++) {
+        const a = this.tanks[i];
+        if (!a.alive) continue;
+        for (let j = i + 1; j < this.tanks.length; j++) {
+          const b = this.tanks[j];
+          if (!b.alive) continue;
+          const dx = b.x - a.x, dy = b.y - a.y;
+          const d = Math.hypot(dx, dy);
+          const minD = CFG.tankRadius * 2;
+          if (d > 1e-6 && d < minD) {
+            const push = (minD - d) / 2;
+            a.x -= dx / d * push; a.y -= dy / d * push;
+            b.x += dx / d * push; b.y += dy / d * push;
+            this.resolveTankWalls(a);
+            this.resolveTankWalls(b);
+          }
+        }
+      }
+
+      // 2. 子弹推进与弹射
+      const SUBSTEPS = 2;
+      for (let i = this.bullets.length - 1; i >= 0; i--) {
+        const b = this.bullets[i];
+        b.life += dt;
+        b.bounceImmune = Math.max(0, b.bounceImmune - dt);
+        let dead = b.life >= CFG.bulletLifetime;
+        const sub = dt / SUBSTEPS;
+        for (let s = 0; s < SUBSTEPS && !dead; s++) {
+          const prev = { x: b.x, y: b.y };
+          b.x += b.vx * sub;
+          b.y += b.vy * sub;
+          dead = this.resolveBulletBoundary(b);
+          if (dead) break;
+          dead = this.resolveBulletBarriers(b, prev);
+          if (dead) break;
+          dead = this.resolveBulletTanks(b);
+        }
+        if (dead) this.bullets.splice(i, 1);
+      }
+
+      // 3. 安全区持续扣血
+      const z = this.safeZone;
+      for (const tank of this.tanks) {
+        if (!tank.alive) continue;
+        const inside = tank.x >= z.x && tank.x <= z.x + z.w && tank.y >= z.y && tank.y <= z.y + z.h;
+        if (!inside) {
+          tank.zoneTimer += dt;
+          while (tank.zoneTimer + 1e-9 >= CFG.zoneDamageInterval) {
+            tank.zoneTimer -= CFG.zoneDamageInterval;
+            this.damage(tank, 1, null, 'zone');
+          }
+        }
+      }
+
+      // 4. 胜负判定
+      const alive = this.tanks.filter(t => t.alive);
+      if (alive.length <= 1) {
+        this.phase = 'ended';
+        this.winner = alive.length === 1 ? alive[0] : null;
+        this.result = {
+          winner: this.winner ? this.winner.id : null,
+          winnerName: this.winner ? this.winner.name : '平局',
+          draw: !this.winner,
+          time: this.time,
+          stats: this.tanks.map(t => ({
+            id: t.id, name: t.name, hp: t.hp, alive: t.alive,
+            shots: t.shots, hits: t.hits, kills: t.kills, zoneDamage: t.zoneDamage
+          }))
+        };
+        this.onEvent('end', this.result);
+      }
+
+      this.updateEffects(dt);
+    }
+
+    resolveTankWalls(tank) {
+      const r = CFG.tankRadius;
+      tank.x = clamp(tank.x, r, CFG.arenaWidth - r);
+      tank.y = clamp(tank.y, r, CFG.arenaHeight - r);
+      for (let k = 0; k < 3; k++) {
+        let pushed = false;
+        for (const rect of WALL_RECTS) {
+          if (circleRectHit(tank.x, tank.y, r, rect)) {
+            pushOutOfRect(tank, rect, r);
+            pushed = true;
+          }
+        }
+        tank.x = clamp(tank.x, r, CFG.arenaWidth - r);
+        tank.y = clamp(tank.y, r, CFG.arenaHeight - r);
+        if (!pushed) break;
+      }
+    }
+
+    resolveBulletBoundary(b) {
+      const r = CFG.bulletRadius;
+      let hit = false;
+      if (b.x < r) { b.x = r; b.vx = Math.abs(b.vx); hit = true; }
+      else if (b.x > CFG.arenaWidth - r) { b.x = CFG.arenaWidth - r; b.vx = -Math.abs(b.vx); hit = true; }
+      if (b.y < r) { b.y = r; b.vy = Math.abs(b.vy); hit = true; }
+      else if (b.y > CFG.arenaHeight - r) { b.y = CFG.arenaHeight - r; b.vy = -Math.abs(b.vy); hit = true; }
+      if (hit) {
+        if (b.bouncesLeft <= 0) return true;
+        if (b.bounceImmune <= 0) {
+          b.bouncesLeft -= 1;
+          b.bounceImmune = CFG.bounceImmune;
+          this.emitEffect('bounce', b.x, b.y, b.color);
+        }
+      }
+      return false;
+    }
+
+    zoneBarrierActive() {
+      return this.zoneState.stage > CFG.centerZone.activateAfterShrinks;
+    }
+
+    resolveBulletBarriers(b, prev) {
+      const r = CFG.bulletRadius;
+      let hitRect = null;
+      for (const rect of WALL_RECTS) {
+        if (circleRectHit(b.x, b.y, r, rect)) { hitRect = rect; break; }
+      }
+      // 虚空屏障：缩圈 2 次后起效，单向（只挡由内向外），外部子弹可进入
+      if (!hitRect && this.zoneBarrierActive() &&
+          prev.x >= CZ.x && prev.x <= CZ.x + CZ.w &&
+          prev.y >= CZ.y && prev.y <= CZ.y + CZ.h) {
+        for (const rect of CENTER_BORDER_RECTS) {
+          if (!circleRectHit(b.x, b.y, r, rect)) continue;
+          const outward = (rect.side === 'left' && b.vx < 0) ||
+                          (rect.side === 'right' && b.vx > 0) ||
+                          (rect.side === 'top' && b.vy < 0) ||
+                          (rect.side === 'bottom' && b.vy > 0);
+          if (outward) { hitRect = rect; break; }
+        }
+      }
+      if (!hitRect) return false;
+      if (b.bouncesLeft <= 0) return true;
+      const n = pushOutOfRect(b, hitRect, r);
+      // 物理上必须离开墙面；免疫期内（同一弹射的墙角）不再重复扣次数
+      if (Math.abs(n.nx) > Math.abs(n.ny)) b.vx = -b.vx;
+      else b.vy = -b.vy;
+      if (b.bounceImmune <= 0) {
+        b.bouncesLeft -= 1;
+        b.bounceImmune = CFG.bounceImmune;
+        this.emitEffect('bounce', b.x, b.y, b.color);
+        this.onEvent('bounce', { bullet: b });
+      }
+      return false;
+    }
+
+    resolveBulletTanks(b) {
+      const r = CFG.bulletRadius + CFG.tankRadius;
+      for (const tank of this.tanks) {
+        if (!tank.alive) continue; // 包含发射者自身：反弹后命中自己同样扣血
+        const dx = tank.x - b.x, dy = tank.y - b.y;
+        if (dx * dx + dy * dy <= r * r) {
+          const attacker = this.tanks.find(t => t.id === b.ownerId) || null;
+          this.damage(tank, 1, attacker, 'bullet');
+          return true;
+        }
+      }
+      return false;
+    }
+
+    updateEffects(dt) {
+      for (let i = this.effects.length - 1; i >= 0; i--) {
+        this.effects[i].age += dt;
+        if (this.effects[i].age >= this.effects[i].life) this.effects.splice(i, 1);
+      }
+    }
+  }
+
+  TA.Engine = Engine;
+  TA.wallRects = WALL_RECTS;
+})(typeof window !== 'undefined' ? window : globalThis);
