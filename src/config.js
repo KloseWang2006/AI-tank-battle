@@ -56,16 +56,13 @@
     return { x: gx * CELL, y: gy * CELL, w: gw * CELL, h: gh * CELL };
   }
 
-  // 中心黄色虚线标识（参考图 [5.1,2.1]~[6.9,5.9] 格）
-  // 坦克可自由通行；子弹将其四条边视为墙体反弹，不能穿过或进入
+  // 中心黄色虚线标识（参考图 [5.1,2.1]~[6.9,5.9] 格），仅作视觉标识
   const centerZone = (() => {
     const r = gridToRect([5, 2, 2, 4]);
     const inset = 8;
     return {
       x: r.x + inset, y: r.y + inset, w: r.w - inset * 2, h: r.h - inset * 2,
-      borderThick: 6, grid: [5, 2, 2, 4], inset,
-      // 毒圈完成 2 次收缩后（第 3 阶段开始）虚空屏障起效
-      activateAfterShrinks: 2
+      grid: [5, 2, 2, 4], inset
     };
   })();
 
@@ -82,7 +79,7 @@
     maxHp: 3,
     maxAmmo: 5,
     reloadInterval: 1.2,
-    fireCooldown: 0.28,
+    fireCooldown: 0.4,
     bulletSpeed: 420,
     bulletRadius: 4,
     bulletBounces: 3,

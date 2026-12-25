@@ -47,8 +47,7 @@
           <p><b>操作</b>：打开页面后点击画面中央的「开始游戏」进入对局；WASD / 方向键控制 8 方向移动并决定炮口朝向（含四个斜向）；空格 或 鼠标左键（按住可连发）射击；R 重开；P 暂停。URL 支持 <code>?agents=human,ai&amp;seed=20261224</code> 指定阵容与种子。</p>
           <p><b>胜负</b>：双方初始 3 HP，子弹命中扣 1 HP（<b>反弹后命中发射者自身同样扣血</b>），归零即淘汰，最后存活者胜。</p>
           <p><b>弹药</b>：上限 5 发，发射消耗 1 发，每 1.2 秒自动装填 1 发至上限。</p>
-          <p><b>弹射</b>：子弹撞墙体、场地边界，以及激活后的虚空屏障（由内向外）均镜面反弹，最多 3 次；命中坦克即消失。</p>
-          <p><b>虚空屏障（中心黄框）</b>：坦克始终可自由进出通行。<b>毒圈完成 2 次收缩后（第 3 阶段起）屏障起效</b>：外部子弹可射入内部，但内部子弹无法穿出，撞边界即反弹；此前黄框仅为区域标识，不阻挡子弹。</p>
+          <p><b>弹射</b>：子弹撞墙体、场地边界均镜面反弹，最多 3 次；命中坦克即消失。</p>
           <p><b>缩圈</b>：开局全图可活动；4 阶段吃鸡式缩圈，每阶段等待 12 秒后用 10 秒缩至下一安全区并保持，区外每 1.5 秒扣 1 HP。</p>
           <p><b>Hy4.1 flash（默认对手）</b>：360° 自由移动与瞄准；开火前用与引擎同构的弹道仿真校验，只发射「无反弹直线命中对手且绝不伤及自身」的弹道，并主动规避子弹（含自己的弹）、墙体与安全区边界。</p>
         </div>
@@ -148,12 +147,19 @@
   startBtn.addEventListener('click', startGame);
   updateMatchup();
 
+  const MAX_STEPS_PER_FRAME = 2;
   function loop(now) {
-    const dt = Math.min(0.1, (now - last) / 1000);
+    const dt = Math.min(FIXED * MAX_STEPS_PER_FRAME, (now - last) / 1000);
     last = now;
     if (started && !paused) {
       acc += dt;
-      while (acc >= FIXED) { engine.step(FIXED); acc -= FIXED; }
+      let steps = 0;
+      while (acc >= FIXED && steps < MAX_STEPS_PER_FRAME) {
+        engine.step(FIXED);
+        acc -= FIXED;
+        steps++;
+      }
+      if (steps === MAX_STEPS_PER_FRAME && acc >= FIXED) acc = 0;
     } else {
       acc = 0;
     }

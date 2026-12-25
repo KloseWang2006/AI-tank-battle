@@ -24,7 +24,7 @@
   const MAX_BOUNCES = 3;           // 最大弹射次数
   const BULLET_LIFE = 4.0;         // 子弹存活上限 s
   const BOUNCE_IMMUNE = 0.05;      // 弹射同面免疫 s
-  const FIRE_COOLDOWN = 0.28;      // 射击冷却 s
+  const FIRE_COOLDOWN = 0.4;      // 射击冷却 s
   const WALL_HALF = 11 / 2;        // 墙厚一半 5.5
   const ARENA_W = 960, ARENA_H = 640;
 

@@ -21,15 +21,8 @@
       : { x1: w.x1 - h, y1: Math.min(w.y1, w.y2), x2: w.x1 + h, y2: Math.max(w.y1, w.y2) };
   });
 
-  // 中心黄色虚线框的四条边：仅对子弹生效，等同于墙体
+  // 中心黄色区域仅作视觉标识，不参与任何碰撞
   const CZ = CFG.centerZone;
-  const CZ_HALF = CZ.borderThick / 2;
-  const CENTER_BORDER_RECTS = [
-    { x1: CZ.x, y1: CZ.y - CZ_HALF, x2: CZ.x + CZ.w, y2: CZ.y + CZ_HALF, side: 'top' },
-    { x1: CZ.x, y1: CZ.y + CZ.h - CZ_HALF, x2: CZ.x + CZ.w, y2: CZ.y + CZ.h + CZ_HALF, side: 'bottom' },
-    { x1: CZ.x - CZ_HALF, y1: CZ.y, x2: CZ.x + CZ_HALF, y2: CZ.y + CZ.h, side: 'left' },
-    { x1: CZ.x + CZ.w - CZ_HALF, y1: CZ.y, x2: CZ.x + CZ.w + CZ_HALF, y2: CZ.y + CZ.h, side: 'right' }
-  ];
 
   function pushOutOfRect(body, rect, r) {
     const nx = clamp(body.x, rect.x1, rect.x2);
@@ -390,27 +383,14 @@
     }
 
     zoneBarrierActive() {
-      return this.zoneState.stage > CFG.centerZone.activateAfterShrinks;
+      return false; // 中心区域仅作视觉标识
     }
 
-    resolveBulletBarriers(b, prev) {
+    resolveBulletBarriers(b) {
       const r = CFG.bulletRadius;
       let hitRect = null;
       for (const rect of WALL_RECTS) {
         if (circleRectHit(b.x, b.y, r, rect)) { hitRect = rect; break; }
-      }
-      // 虚空屏障：缩圈 2 次后起效，单向（只挡由内向外），外部子弹可进入
-      if (!hitRect && this.zoneBarrierActive() &&
-          prev.x >= CZ.x && prev.x <= CZ.x + CZ.w &&
-          prev.y >= CZ.y && prev.y <= CZ.y + CZ.h) {
-        for (const rect of CENTER_BORDER_RECTS) {
-          if (!circleRectHit(b.x, b.y, r, rect)) continue;
-          const outward = (rect.side === 'left' && b.vx < 0) ||
-                          (rect.side === 'right' && b.vx > 0) ||
-                          (rect.side === 'top' && b.vy < 0) ||
-                          (rect.side === 'bottom' && b.vy > 0);
-          if (outward) { hitRect = rect; break; }
-        }
       }
       if (!hitRect) return false;
       if (b.bouncesLeft <= 0) return true;

@@ -48,7 +48,7 @@
     var BULLET_LIFE = CFG.bulletLifetime || 4.0;
     var BOUNCE_IMMUNE = CFG.bounceImmune || 0.05;
     var MUZZLE = TANK_R + 8;                    // 23 px 炮口出生距离
-    var COOLDOWN_TICKS = Math.ceil((CFG.fireCooldown || 0.28) / DT); // 17 tick
+    var COOLDOWN_TICKS = Math.ceil((CFG.fireCooldown || 0.4) / DT); // 24 tick
     var WALL_HALF = (CFG.wallThick || 11) / 2;
     var BORDER_HALF = ((CFG.centerZone && CFG.centerZone.borderThick) || 6) / 2;
 

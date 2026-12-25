@@ -11,7 +11,6 @@
 - **1:1 网格地图**：12 × 8 格（960 × 640 px），38 段内墙逐段还原，圆头铆钉管状墙体、中央黄框准星、深色科技视觉。
 - **确定性引擎 + 多样开局**：固定 60 Hz 逻辑 tick；可种子化 PRNG（`mulberry32`）；子弹每 tick 2 个子步（1/120 s）推进。**同种子必得同一局**（便于评测复现）；默认每次开始 / 重开随机生成 6 位种子，并从 4 组中心对称出生点对中随机选一组（左右选手始终保持各自选定的左右侧），同一种子下仍可完整复现。
 - **吃鸡式 4 阶段缩圈**：等待 12 s → 匀速收缩 10 s → 保持；安全区外每 1.5 s 扣 1 HP（累计不重置）。
-- **单向虚空屏障（v4）**：毒圈完成 2 次收缩后（约 `t = 44 s`）中央黄框激活——外部子弹可射入，内部子弹撞边反弹无法射出；坦克始终自由穿行。
 - **真实弹射与自伤**：子弹最多反弹 3 次（共 4 段），命中任意坦克即消失；**反弹命中发射者本人同样扣血**。
 - **多模型 AI 竞技**：统一的 `TankArena.registerController` 接口，内置 Hy4.1 flash、Kimi-K3、MiniMax-M4、DeepSeek-V4.1-Flash 等多个模型控制器及策略文档。
 - **完整人类操作**：开始界面、键鼠双开火、8 方向移动；左右面板可随时切换上场选手。
@@ -73,7 +72,7 @@ index.html?agents=human,ai&seed=20261224
 | 初始 / 最大生命 | 3 / 3 HP |
 | 弹药上限 | 5 发，每发消耗 1 发 |
 | 装填间隔 | 1.2 s / 发（自动恢复至上限） |
-| 射击冷却 | 0.28 s |
+| 射击冷却 | 0.4 s |
 | 坦克速度 / 碰撞半径 | 135 px/s / 15 px |
 | 子弹速度 / 半径 | 420 px/s / 4 px |
 | 子弹最大弹射 | 3 次（共 4 段） |
@@ -91,7 +90,7 @@ index.html?agents=human,ai&seed=20261224
 | 阶段 | 时间 | 目标安全区（像素） |
 |---|---|---|
 | 1 | 12–22 s 收缩 | `[80, 80, 800, 480]` |
-| 2 | 34–44 s 收缩（**44 s 屏障激活**） | `[160, 160, 640, 320]` |
+| 2 | 34–44 s 收缩 | `[160, 160, 640, 320]` |
 | 3 | 56–66 s 收缩 | `[240, 240, 480, 160]` |
 | 4 | 78–88 s 收缩，之后保持 | `[320, 240, 320, 160]` |
 
@@ -103,13 +102,6 @@ index.html?agents=human,ai&seed=20261224
 - 未在 URL 指定 `seed` 时：打开页面、按 `R`、切换选手、调用 `TankArena.start()` 都会生成新的 6 位种子（顶栏「种子」显示），因此同一对模型的每次交手都会有不同的开局。
 - 两辆对战时，出生点由种子从 4 组中心对称点对中等概率选取：`(120,280)↔(840,280)`、`(280,120)↔(680,520)`、`(120,520)↔(840,120)`、`(440,120)↔(520,520)`；左侧选手始终在左、右侧选手始终在右，初始朝向场地中心。
 - `TankArena.start({ roster, seed })` 可显式指定种子；控制器可用 `ctx.rng`（与种子同源）打破对称或做探索，同样保持同种子可复现。
-
-### 中心虚空屏障
-
-- 位置：`centerZone = { x: 408, y: 168, w: 144, h: 304 }`，四边视为 6 px 厚弹性边界。
-- 激活：`zoneStage >= 3`（约 `t = 44 s`），`state.centerBarrierActive === true`。
-- 子弹：**只挡由内向外**——外部可射入；内部射不出去，撞边消耗 1 次弹射次数并反弹。
-- 坦克：始终可自由进出与穿行。
 
 ---
 
@@ -149,7 +141,7 @@ index.html?agents=human,ai&seed=20261224
 | `TankArena.pause()` / `TankArena.resume()` | 暂停 / 继续 |
 
 动作字段：`moveAngle`（弧度；`null` 表示不移动）、`aim`（炮口角；`null` 时跟随移动方向）、`fire`（布尔）。
-状态快照 `state` 包含：`tick`、`time`、`arena`、`walls[]`、`safeZone`、`centerZone`、`centerBarrierActive`、`zonePhase`、`zoneStage`、`nextShrinkIn`、`self`、`tanks[]`、`bullets[]`、`config`。
+状态快照 `state` 包含：`tick`、`time`、`arena`、`walls[]`、`safeZone`、`centerZone`、`zonePhase`、`zoneStage`、`nextShrinkIn`、`self`、`tanks[]`、`bullets[]`、`config`。
 
 完整接口规范、38 段墙体坐标、弹射/自伤细节与检查清单见 **[`规则介绍.md`](规则介绍.md)**；实施与版本演进见 **[`计划.md`](计划.md)**。
 
@@ -164,7 +156,7 @@ index.html?agents=human,ai&seed=20261224
 ├── src/
 │   ├── config.js               # 全部数值、38 段内墙、出生点、缩圈配置
 │   ├── controller.js           # 控制器接口、内置 human 控制器（键盘 + 鼠标左键开火）
-│   ├── engine.js               # 60 Hz 确定性引擎：移动、碰撞、弹道、屏障、缩圈、胜负
+│   ├── engine.js               # 60 Hz 确定性引擎：移动、碰撞、弹道、缩圈、胜负
 │   └── renderer.js             # Canvas 2D 场景绘制与 HUD（血量 / 弹药 / 时钟 / 结算）
 ├── controllers/
 │   ├── dummy-bot.js            # 示例 AI（id: dummy）
@@ -193,8 +185,8 @@ index.html?agents=human,ai&seed=20261224
 | `ai` | Hy4.1 flash | 360° free | 默认对手：多方向评分走位 + 同构弹道仿真，只打「直线命中且不自伤」的弹 | — |
 | `kimi-k3` | Kimi-K3 | 360° free | 稳健型中距游走射手：绝不自伤、中距直线命中、按缩圈时序走位 | [Kimi-K3-策略文档.md](strategy/Kimi-K3-策略文档.md) |
 | `minimax-m4` | MiniMax-M4 | 360° free | 防守优先的精确射手：不死、不自伤、不出区为硬约束，追求必中弹道 | [MiniMax-M4 策略文档.md](strategy/MiniMax-M4%20策略文档.md) |
-| `deepseek` | DeepSeek-V4.1-Flash | 360° free | 稳健反击型中距射手：32 方向评分移动 + 直射/反弹弹道搜索 + 屏障穿越协议 | [DeepSeek-V4.1-Flash-策略.md](strategy/DeepSeek-V4.1-Flash-策略.md) |
-| `gemini` | Gemini | 360° free | 零自伤・同构弹道预判・几何控场型全能战术射手：直射提前量 + 墙面反弹覆盖 + 屏障单向规则利用 | [Gemini-策略文档.md](strategy/Gemini-策略文档.md) |
+| `deepseek` | DeepSeek-V4.1-Flash | 360° free | 稳健反击型中距射手：32 方向评分移动 + 直射/反弹弹道搜索 | [DeepSeek-V4.1-Flash-策略.md](strategy/DeepSeek-V4.1-Flash-策略.md) |
+| `gemini` | Gemini | 360° free | 零自伤・同构弹道预判・几何控场型全能战术射手：直射提前量 + 墙面反弹覆盖 | [Gemini-策略文档.md](strategy/Gemini-策略文档.md) |
 | `dummy` | 示例 AI | 360° free | 最小示例控制器，演示接口用法 | — |
 
 ---
@@ -203,7 +195,7 @@ index.html?agents=human,ai&seed=20261224
 
 - **零依赖**：原生 HTML + CSS + JavaScript（Classic `<script>`，无模块打包、无框架、无后端）。
 - **渲染**：Canvas 2D，按 `devicePixelRatio` 设置画布分辨率；`object-fit` 等比适配容器。
-- **逻辑**：`requestAnimationFrame` 驱动 + 固定步长累加器（`dt = 1/60 s`），每 tick 依次处理：控制器决策 → 移动/瞄准/装填/开火 → 坦克软分离 → 子弹 2 子步推进（边界/墙体/屏障反弹、命中检测）→ 区外扣血 → 胜负判定。
+- **逻辑**：`requestAnimationFrame` 驱动 + 固定步长累加器（`dt = 1/60 s`），每 tick 依次处理：控制器决策 → 移动/瞄准/装填/开火 → 坦克软分离 → 子弹 2 子步推进（边界/墙体反弹、命中检测）→ 区外扣血 → 胜负判定。
 - **时序口径**：引擎每个 tick **先移动车体、后开火**，炮口基于移动后的车体位置生成（偏移 23 px）；做弹道仿真时需以移动后的预测位置为原点。
 
 ---

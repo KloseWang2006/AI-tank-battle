@@ -25,18 +25,32 @@
       this.canvas = canvas;
       this.ctx = canvas.getContext('2d');
       const dpr = root.devicePixelRatio || 1;
+      this.dpr = dpr;
       canvas.width = W * dpr;
       canvas.height = H * dpr;
       this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      // 离屏缓存静态地板与墙体，保持原有图层顺序（安全区/中心框位于两者之间）
+      this.floorCache = this.createOffscreen(dpr, c => this.drawFloor(c));
+      this.wallsCache = this.createOffscreen(dpr, c => this.drawWalls(c));
+    }
+
+    createOffscreen(dpr, drawFn) {
+      const off = document.createElement('canvas');
+      off.width = W * dpr;
+      off.height = H * dpr;
+      const octx = off.getContext('2d');
+      octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      drawFn(octx);
+      return off;
     }
 
     render(engine) {
       const ctx = this.ctx;
       ctx.clearRect(0, 0, W, H);
-      this.drawFloor(ctx);
+      ctx.drawImage(this.floorCache, 0, 0, W, H);
       this.drawSafeZone(ctx, engine.safeZone, engine.time, engine.zoneState);
-      this.drawCenterZone(ctx, CFG.centerZone, engine.time, engine.zoneBarrierActive());
-      this.drawWalls(ctx);
+      this.drawCenterZone(ctx, CFG.centerZone, engine.time);
+      ctx.drawImage(this.wallsCache, 0, 0, W, H);
       this.drawEffects(ctx, engine.effects, 'under');
       for (const tank of engine.tanks) if (tank.alive) this.drawTank(ctx, tank, engine.safeZone, engine.time);
       for (const b of engine.bullets) this.drawBullet(ctx, b);
@@ -93,13 +107,8 @@
     }
 
     // 中心黄色虚线标识：按参考图还原（斜线阴影 + 虚线框 + 四角 + 同心圆准星）
-    drawCenterZone(ctx, cz, time, active) {
+    drawCenterZone(ctx, cz, time) {
       ctx.save();
-      // 虚空屏障激活后：内部能量微光
-      if (active) {
-        ctx.fillStyle = `rgba(190, 225, 90, ${0.045 + 0.025 * Math.sin(time * 4)})`;
-        ctx.fillRect(cz.x, cz.y, cz.w, cz.h);
-      }
       // 内部斜线阴影
       ctx.save();
       ctx.beginPath();
@@ -115,9 +124,9 @@
       }
       ctx.restore();
 
-      // 黄绿虚线边框（屏障激活后加亮加粗）
-      ctx.strokeStyle = active ? '#e6ff7a' : '#b9d858';
-      ctx.lineWidth = active ? 2.4 : 1.6;
+      // 黄绿虚线边框
+      ctx.strokeStyle = '#b9d858';
+      ctx.lineWidth = 1.6;
       ctx.setLineDash([8, 5]);
       ctx.lineDashOffset = -(time * 10) % 13;
       ctx.strokeRect(cz.x, cz.y, cz.w, cz.h);
@@ -255,9 +264,15 @@
       ctx.moveTo(b.x, b.y);
       ctx.lineTo(b.x - b.vx * 0.025, b.y - b.vy * 0.025);
       ctx.stroke();
+      // 用半透明同心圆替代 shadowBlur，降低大量子弹时的渲染开销
+      const outerR = CFG.bulletRadius + 4 + b.bouncesLeft * 1.4;
+      const innerR = CFG.bulletRadius + 1.8 + b.bouncesLeft * 0.6;
+      ctx.fillStyle = b.color;
+      ctx.globalAlpha = 0.16;
+      ctx.beginPath(); ctx.arc(b.x, b.y, outerR, 0, Math.PI * 2); ctx.fill();
+      ctx.globalAlpha = 0.32;
+      ctx.beginPath(); ctx.arc(b.x, b.y, innerR, 0, Math.PI * 2); ctx.fill();
       ctx.globalAlpha = 1;
-      ctx.shadowColor = b.color;
-      ctx.shadowBlur = 10 + b.bouncesLeft * 3;
       ctx.fillStyle = b.bouncesLeft > 0 ? '#ffffff' : '#ffd7a0';
       ctx.beginPath(); ctx.arc(b.x, b.y, CFG.bulletRadius, 0, Math.PI * 2); ctx.fill();
       ctx.restore();
@@ -314,6 +329,9 @@
       this.resultTitle = document.getElementById('resultTitle');
       this.resultBody = document.getElementById('resultBody');
       this.lastShown = false;
+      this.cardRefs = [];
+      this.lastClock = '';
+      this.lastShrink = '';
     }
 
     buildPanels() {
@@ -324,6 +342,9 @@
         box.innerHTML = '';
         return box;
       });
+      this.cardRefs = [];
+      this.lastClock = '';
+      this.lastShrink = '';
       tanks.forEach((t, i) => {
         const panel = boxes[i % 2];
         const card = document.createElement('div');
@@ -338,41 +359,87 @@
           <div class="stat-line"></div>
           <div class="state-badge">作战中</div>`;
         panel.appendChild(card);
+        const hpBox = card.querySelector('.hp-pips');
+        const amBox = card.querySelector('.ammo-pips');
+        const hpPips = [];
+        const amPips = [];
+        for (let j = 0; j < t.maxHp; j++) {
+          const el = document.createElement('i');
+          hpBox.appendChild(el);
+          hpPips.push(el);
+        }
+        for (let j = 0; j < t.maxAmmo; j++) {
+          const el = document.createElement('i');
+          amBox.appendChild(el);
+          amPips.push(el);
+        }
+        this.cardRefs.push({
+          nameEl: card.querySelector('.tank-name'),
+          hpTextEl: card.querySelector('.hp-text'),
+          ammoTextEl: card.querySelector('.ammo-text'),
+          hpPips,
+          amPips,
+          statEl: card.querySelector('.stat-line'),
+          badgeEl: card.querySelector('.state-badge'),
+          prev: { name: null, hp: null, maxHp: t.maxHp, ammo: null, maxAmmo: t.maxAmmo, stat: null, alive: null }
+        });
       });
     }
 
     update() {
       const e = this.engine;
-      this.clock.textContent = fmtTime(e.time);
-      const zs = e.zoneState;
-      const tag = e.zoneBarrierActive() ? ' · 虚空屏障已激活' : '';
-      if (zs.phase === 'wait') {
-        this.shrinkClock.textContent = `第 ${zs.stage} 阶段 · ${Math.ceil(zs.nextShrinkIn)}秒后缩圈${tag}`;
-      } else if (zs.phase === 'shrink') {
-        this.shrinkClock.textContent = `第 ${zs.stage} 阶段 · 收缩中 ${Math.ceil(zs.shrinkRemaining)}秒${tag}`;
-      } else {
-        this.shrinkClock.textContent = `最终安全区${tag}`;
+      const clockText = fmtTime(e.time);
+      if (clockText !== this.lastClock) {
+        this.lastClock = clockText;
+        this.clock.textContent = clockText;
       }
-      const cards = document.querySelectorAll('.tank-card');
+      const zs = e.zoneState;
+      let shrinkText;
+      if (zs.phase === 'wait') {
+        shrinkText = `第 ${zs.stage} 阶段 · ${Math.ceil(zs.nextShrinkIn)}秒后缩圈`;
+      } else if (zs.phase === 'shrink') {
+        shrinkText = `第 ${zs.stage} 阶段 · 收缩中 ${Math.ceil(zs.shrinkRemaining)}秒`;
+      } else {
+        shrinkText = '最终安全区';
+      }
+      if (shrinkText !== this.lastShrink) {
+        this.lastShrink = shrinkText;
+        this.shrinkClock.textContent = shrinkText;
+      }
       e.tanks.forEach((t, i) => {
-        const card = cards[i];
-        if (!card) return;
-        card.querySelector('.tank-name').textContent = t.name;
-        card.querySelector('.hp-text').textContent = `${t.hp} / ${t.maxHp}`;
-        card.querySelector('.ammo-text').textContent = `${t.ammo} / ${t.maxAmmo}`;
-        const hp = card.querySelector('.hp-pips');
-        const am = card.querySelector('.ammo-pips');
-        if (hp.children.length !== t.maxHp) {
-          hp.innerHTML = ''; am.innerHTML = '';
-          for (let j = 0; j < t.maxHp; j++) hp.appendChild(document.createElement('i'));
-          for (let j = 0; j < t.maxAmmo; j++) am.appendChild(document.createElement('i'));
+        const ref = this.cardRefs[i];
+        if (!ref) return;
+        const p = ref.prev;
+        if (t.name !== p.name) {
+          p.name = t.name;
+          ref.nameEl.textContent = t.name;
         }
-        [...hp.children].forEach((el, j) => el.className = j < t.hp ? 'on' : '');
-        [...am.children].forEach((el, j) => el.className = j < t.ammo ? 'on' : '');
-        card.querySelector('.stat-line').textContent = `命中 ${t.hits} · 击杀 ${t.kills} · 区外伤 ${t.zoneDamage}`;
-        const badge = card.querySelector('.state-badge');
-        badge.textContent = t.alive ? '作战中' : '已淘汰';
-        badge.className = 'state-badge' + (t.alive ? '' : ' dead');
+        if (t.hp !== p.hp || t.maxHp !== p.maxHp) {
+          p.hp = t.hp;
+          p.maxHp = t.maxHp;
+          ref.hpTextEl.textContent = `${t.hp} / ${t.maxHp}`;
+          for (let j = 0; j < ref.hpPips.length; j++) {
+            ref.hpPips[j].className = j < t.hp ? 'on' : '';
+          }
+        }
+        if (t.ammo !== p.ammo || t.maxAmmo !== p.maxAmmo) {
+          p.ammo = t.ammo;
+          p.maxAmmo = t.maxAmmo;
+          ref.ammoTextEl.textContent = `${t.ammo} / ${t.maxAmmo}`;
+          for (let j = 0; j < ref.amPips.length; j++) {
+            ref.amPips[j].className = j < t.ammo ? 'on' : '';
+          }
+        }
+        const statText = `命中 ${t.hits} · 击杀 ${t.kills} · 区外伤 ${t.zoneDamage}`;
+        if (statText !== p.stat) {
+          p.stat = statText;
+          ref.statEl.textContent = statText;
+        }
+        if (t.alive !== p.alive) {
+          p.alive = t.alive;
+          ref.badgeEl.textContent = t.alive ? '作战中' : '已淘汰';
+          ref.badgeEl.className = 'state-badge' + (t.alive ? '' : ' dead');
+        }
       });
       if (e.phase === 'ended' && !this.lastShown) {
         this.lastShown = true;
