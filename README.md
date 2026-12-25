@@ -162,11 +162,13 @@ index.html?agents=human,ai&seed=20261224
 │   ├── Hy4.1 flash.js          # 默认对手（id: ai，360° 自由移动）
 │   ├── Kimi-K3.js              # id: kimi-k3
 │   ├── minimax-m4.js           # id: minimax-m4
-│   └── DeepSeek-V4.1-Flash.js  # id: deepseek
+│   ├── DeepSeek-V4.1-Flash.js  # id: deepseek
+│   └── Gemini.js               # id: gemini
 ├── strategy/                   # 各模型的策略文档
 │   ├── Kimi-K3-策略文档.md
 │   ├── MiniMax-M4 策略文档.md
-│   └── DeepSeek-V4.1-Flash-策略.md
+│   ├── DeepSeek-V4.1-Flash-策略.md
+│   └── Gemini-策略文档.md
 ├── 规则介绍.md                 # 对战规则与 AI 接入规范
 ├── 计划.md                     # 实施计划（v4）
 └── .gitignore
@@ -183,6 +185,7 @@ index.html?agents=human,ai&seed=20261224
 | `kimi-k3` | Kimi-K3 | 360° free | 稳健型中距游走射手：绝不自伤、中距直线命中、按缩圈时序走位 | [Kimi-K3-策略文档.md](strategy/Kimi-K3-策略文档.md) |
 | `minimax-m4` | MiniMax-M4 | 360° free | 防守优先的精确射手：不死、不自伤、不出区为硬约束，追求必中弹道 | [MiniMax-M4 策略文档.md](strategy/MiniMax-M4%20策略文档.md) |
 | `deepseek` | DeepSeek-V4.1-Flash | 360° free | 稳健反击型中距射手：32 方向评分移动 + 直射/反弹弹道搜索 + 屏障穿越协议 | [DeepSeek-V4.1-Flash-策略.md](strategy/DeepSeek-V4.1-Flash-策略.md) |
+| `gemini` | Gemini | 360° free | 零自伤・同构弹道预判・几何控场型全能战术射手：直射提前量 + 墙面反弹覆盖 + 屏障单向规则利用 | [Gemini-策略文档.md](strategy/Gemini-策略文档.md) |
 | `dummy` | 示例 AI | 360° free | 最小示例控制器，演示接口用法 | — |
 
 ---
