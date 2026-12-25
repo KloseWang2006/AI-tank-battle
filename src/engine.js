@@ -85,10 +85,21 @@
       this.zoneState = this.computeZoneState(0);
       this.safeZone = this.zoneState.rect;
 
+      // 出生点：2 辆对战时从 4 组中心对称出生点对里按种子随机选一组；左侧选手始终在左、右侧选手始终在右
+      // （保持左右侧别不变且完全对称公平，同时让不同种子/每次重开产生不同开局；≥3 辆按出生点表顺序）
+      const P = CFG.spawnPoints;
+      const pairCount = Math.floor(P.length / 2);
+      let spawns = null;
+      if (this.roster.length === 2 && pairCount > 0) {
+        const pi = Math.floor(this.rng() * pairCount) % pairCount;
+        spawns = [P[pi * 2], P[pi * 2 + 1]]; // 每组前半为左侧点、后半为右侧点
+      }
+
       this.roster.forEach((id, idx) => {
         const def = TA.getController(id);
         if (!def) return;
-        const p = CFG.spawnPoints[idx % CFG.spawnPoints.length];
+        const p = spawns ? spawns[idx] : P[idx % P.length];
+        const facing = p.x > CFG.arenaWidth / 2 ? Math.PI : 0; // 初始朝向场地中心
         let ctrl;
         try {
           ctrl = def.create({ rng: this.rng, config: CFG, id });
@@ -99,7 +110,7 @@
         this.tanks.push({
           id, name: def.name || id, color: def.color || '#ffffff',
           movementMode: def.movementMode || 'free',
-          x: p.x, y: p.y, angle: idx === 0 ? 0 : Math.PI,
+          x: p.x, y: p.y, angle: facing,
           hp: CFG.maxHp, maxHp: CFG.maxHp,
           ammo: CFG.maxAmmo, maxAmmo: CFG.maxAmmo,
           reloadTimer: 0, fireTimer: 0, zoneTimer: 0,

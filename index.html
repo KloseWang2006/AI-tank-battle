@@ -17,6 +17,7 @@
       <div class="clocks">
         <span>对局时间 <b id="clock">0分00秒</b></span>
         <span class="shrink"><b id="shrinkClock">第 1 阶段 · 12秒后缩圈</b></span>
+        <span class="seed">种子 <b id="seedLabel">—</b></span>
       </div>
     </div>
     <div class="canvas-wrap">
@@ -27,7 +28,7 @@
           <h2>准备就绪</h2>
           <p class="start-matchup" id="startMatchup"></p>
           <button class="start-btn" id="startBtn" type="button">开始游戏</button>
-          <p class="start-tip">WASD / 方向键移动 · 空格 或 鼠标左键 开火 · R 重开 · P 暂停</p>
+          <p class="start-tip">WASD / 方向键移动 · 空格 或 鼠标左键 开火 · R 重开 · P 暂停<br>每次开始或重开随机种子与出生点；加 <code>?seed=数字</code> 可复现</p>
         </div>
       </div>
       <div class="result-overlay" id="resultOverlay" hidden>
@@ -75,13 +76,23 @@
   const TA = window.TankArena;
   const params = new URLSearchParams(location.search);
   const roster = (params.get('agents') || TA.CONFIG.defaultRoster.join(',')).split(',').map(s => s.trim()).filter(Boolean);
-  const seed = Number(params.get('seed')) || TA.CONFIG.defaultSeed;
+  const seedParam = params.get('seed');
+  const fixedSeed = seedParam !== null && seedParam.trim() !== '' && Number.isFinite(Number(seedParam));
+  const urlSeed = fixedSeed ? (Number(seedParam) >>> 0) : TA.CONFIG.defaultSeed;
+  const rollSeed = () => 100000 + Math.floor(Math.random() * 900000);
+  let seed = fixedSeed ? urlSeed : rollSeed();
 
   const engine = new TA.Engine({ roster, seed });
   const renderer = new TA.Renderer(document.getElementById('canvas'));
   const hud = new TA.HUD(engine);
   hud.buildPanels();
   TA.currentEngine = engine;
+
+  function refreshSeedLabel() {
+    const el = document.getElementById('seedLabel');
+    if (el) el.textContent = String(seed);
+  }
+  refreshSeedLabel();
 
   // 左右选手选择：切换后重建对局并同步更新界面名称
   const leftSelect = document.getElementById('leftSelect');
@@ -102,7 +113,9 @@
   }
   const currentRoster = () => [leftSelect.value, rightSelect.value].filter(Boolean);
   function applyRoster() {
+    if (!fixedSeed) seed = rollSeed();
     engine.reset(currentRoster(), seed);
+    refreshSeedLabel();
     hud.buildPanels();
     hud.update();
     updateMatchup();
@@ -152,7 +165,9 @@
 
   window.addEventListener('keydown', e => {
     if (e.code === 'KeyR') {
+      if (!fixedSeed) seed = rollSeed();
       engine.reset(currentRoster(), seed);
+      refreshSeedLabel();
       hud.buildPanels();
       hud.update();
       paused = false;
@@ -164,8 +179,10 @@
   // 对外控制接口：供外部 Agent / 控制台动态接入参赛
   TA.start = function (opts = {}) {
     const nextRoster = opts.roster || currentRoster();
-    const nextSeed = opts.seed ?? seed;
-    engine.reset(nextRoster, nextSeed);
+    const hasSeed = opts.seed !== undefined && opts.seed !== null && Number.isFinite(Number(opts.seed));
+    seed = hasSeed ? (Number(opts.seed) >>> 0) : (fixedSeed ? urlSeed : rollSeed());
+    engine.reset(nextRoster, seed);
+    refreshSeedLabel();
     fillSelectors();
     hud.buildPanels();
     hud.update();
