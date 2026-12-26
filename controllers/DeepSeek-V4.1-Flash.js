@@ -29,10 +29,14 @@
   const CZ_BORDER = (CFG.centerZone && CFG.centerZone.borderThick) || 6;
   const ZONES = CFG.safeZones || [
     { wait: 12, shrink: 10, grid: [1, 1, 10, 6] },
-    { wait: 12, shrink: 10, grid: [2, 2, 8, 4] },
-    { wait: 12, shrink: 10, grid: [3, 3, 6, 2] },
-    { wait: 12, shrink: 10, grid: [4, 3, 4, 2] }
+    { wait: 12, shrink: 10, grid: [3, 2, 6, 4] },
+    { wait: 12, shrink: 10, grid: [4, 3, 4, 2] },
+    { wait: 12, shrink: 10, grid: [5, 3, 2, 2] }
   ];
+  const PICKUP_DEF = CFG.pickup || {};
+  const PICKUP_RADIUS = PICKUP_DEF.radius || 15;
+  const MAX_LASER = PICKUP_DEF.maxLaserCharges || 1;
+  const PICKUP_REACH = TANK_R + PICKUP_RADIUS; // 30
 
   function circleRectHit(cx, cy, r, rect) {
     const nx = clamp(cx, rect.x1, rect.x2), ny = clamp(cy, rect.y1, rect.y2);
@@ -141,6 +145,29 @@
   }
   function rectFromGrid(g) {
     return { x: g[0] * CELL, y: g[1] * CELL, w: g[2] * CELL, h: g[3] * CELL };
+  }
+
+  // 按规则阶段表预测任意时刻的安全区矩形（与引擎同构；仅用于拾取物到达时是否仍在圈内的判断）
+  function zoneRectAt(t) {
+    let cur = rectFromGrid(CFG.initialZoneGrid || [0, 0, COLS, ROWS]);
+    let tt = t;
+    for (let i = 0; i < ZONES.length; i++) {
+      const zn = ZONES[i];
+      const wait = zn.wait || 0, shrink = zn.shrink || 0;
+      const target = rectFromGrid(zn.grid);
+      if (tt < wait) return cur;
+      tt -= wait;
+      if (tt < shrink) {
+        const pr = shrink > 0 ? tt / shrink : 1;
+        return {
+          x: cur.x + (target.x - cur.x) * pr, y: cur.y + (target.y - cur.y) * pr,
+          w: cur.w + (target.w - cur.w) * pr, h: cur.h + (target.h - cur.h) * pr
+        };
+      }
+      tt -= shrink;
+      cur = target;
+    }
+    return cur;
   }
 
   const leadBodyTmp = { x: 0, y: 0 };
@@ -577,6 +604,7 @@
       function decide(state) {
         ensureInit(state);
         const me = state.self;
+        const laserNow = (me.laserCharges || 0) > 0 && MAX_LASER > 0;
         const cfg = state.config || {};
         const TS = cfg.tankSpeed || CFG.tankSpeed;
         const BS = cfg.bulletSpeed || CFG.bulletSpeed;
@@ -644,6 +672,11 @@
         })[0] || null;
         const enemyInsideCZ = enemies.some(e => insideCZ(e.x, e.y, cz));
         const anyEnemyOpposite = enemies.some(e => !insideCZ(e.x, e.y, cz) && mySide !== 0 && ((e.x < cz.x) ? -1 : 1) !== mySide);
+        // 持有激光充能的敌人：下一次开火为瞬时激光，用于走位规避其直射线
+        const laserEnemies = [];
+        for (let i = 0; i < enemies.length; i++) {
+          if ((enemies[i].laserCharges || 0) > 0) laserEnemies.push(enemies[i]);
+        }
 
         // 子弹分析（所有子弹按最多 4.0 s 寿命仿真；保留前 0.8 s 轨迹用于机动评估）
         const bulletData = [];
@@ -668,12 +701,12 @@
         // 模式判定
         let mode = 'N';
         const dNear = nearest ? Math.hypot(nearest.x - me.x, nearest.y - me.y) : 9999;
-        if (me.hp <= 1 || (me.ammo === 0 && dNear <= 480) ||
+        if (me.hp <= 1 || (me.ammo === 0 && !laserNow && dNear <= 480) ||
             (nearest && dNear <= 260 && escapeCount(wi, me.x, me.y, z, TS) <= 1) ||
             zoneMargin(me.x, me.y, z) < 0) {
           mode = 'S';
         } else {
-          let cautious = (me.hp === 2) || (me.ammo === 1) || (nearest !== null && dNear <= 170);
+          let cautious = (me.hp === 2) || (me.ammo === 1 && !laserNow) || (nearest !== null && dNear <= 170);
           if (!cautious && enemies.length >= 2) {
             for (let i = 0; i < enemies.length && !cautious; i++) {
               const ei = enemies[i];
@@ -762,6 +795,48 @@
           }
         }
 
+        // 激光拾取物：激光是瞬时命中、不耗普通弹药的免费 1 点伤害，抢到还能阻止敌方获得；
+        // 除保命/回圈硬约束外积极拾取：不要求顺路、允许缺弹退避态与残血近距安全窗口
+        let pickupGoal = null;
+        const preFocus = zoneFocus !== null && zoneFocus.kind === 'pre';
+        // 不再因 !urgent 放弃拾取：urgent 时方向选择本身已被限制在 minD≥25 的安全候选内，导航仍可引导安全地靠近
+        // 预占位（pre）状态下若抢完仍来得及进下一圈，也允许顺路抢激光
+        if (!laserNow && (me.laserCharges || 0) < MAX_LASER && state.pickups && state.pickups.length &&
+            (!zoneFocus || preFocus) && dz0 >= 0) {
+          const trappedS = nearest !== null && dNear <= 260 && escapeCount(wi, me.x, me.y, z, TS) <= 1;
+          let bestP = null, bestD = Infinity;
+          for (let pi = 0; pi < state.pickups.length; pi++) {
+            const p = state.pickups[pi];
+            const dp = Math.hypot(p.x - me.x, p.y - me.y);
+            if (dp <= PICKUP_REACH + 1 || dp > 760) continue;
+            // 到达时（含 0.25 s 裕量）拾取物仍在安全区内缩 15 px 以内，避免白跑或冲收缩边
+            const tReach = dp / TS + 0.12;
+            const zAt = zoneRectAt(now + tReach + 0.25);
+            if (p.x < zAt.x + PICKUP_RADIUS || p.x > zAt.x + zAt.w - PICKUP_RADIUS ||
+                p.y < zAt.y + PICKUP_RADIUS || p.y > zAt.y + zAt.h - PICKUP_RADIUS) continue;
+            if (preFocus) {
+              const ns = state.nextShrinkIn;
+              const tBack = distToRect(p.x, p.y, zoneFocus.rect) / TS;
+              if (typeof ns !== 'number' || tReach + 0.1 + tBack > ns - 0.35) continue;
+            }
+            if (nearest) {
+              const de = Math.hypot(p.x - nearest.x, p.y - nearest.y);
+              // 竞速判定：仅当敌方明显更近（>30 px）才放弃，其余情况均争取
+              if (de + 30 < dp) continue;
+            }
+            if (mode === 'S') {
+              if (trappedS) continue; // 被钉在死角优先脱困
+              if (me.hp <= 1) {
+                // 残血：只接极近且明显远离敌人的顺路拾取，不绕远不冒险
+                if (dp > 150 || dNear <= 220) continue;
+                if (nearest && Math.hypot(p.x - nearest.x, p.y - nearest.y) < 240) continue;
+              } // 其余 S 态（hp≥2 且未被钉死角）也允许抢激光
+            }
+            if (dp < bestD) { bestD = dp; bestP = p; }
+          }
+          if (bestP) { pickupGoal = bestP; if (preFocus) zoneFocus = null; }
+        }
+
         // 机动目标（导航 + 权重）
         let nav = null;
         if (active && myInsideCZ && !crossing) {
@@ -794,6 +869,10 @@
           const wp = findWaypoint(wi, me, crossingGoal.x, crossingGoal.y,
             { zoneRect: currentZ, zonePenalty: 45, avoidCZ: false, allowCZ: true, cz });
           nav = { x: wp.x, y: wp.y, weight: 135, kind: 'cross' };
+        } else if (pickupGoal) {
+          const wp = findWaypoint(wi, me, pickupGoal.x, pickupGoal.y,
+            { zoneRect: currentZ, zonePenalty: 25, avoidCZ: active, allowCZ: false, cz });
+          nav = { x: wp.x, y: wp.y, weight: 140, kind: 'pickup' };
         } else if (mode === 'S' && nearest) {
           const refuge = chooseRefuge(
             { wallIdx: wi, cz, active }, me, currentZ, nearest, active);
@@ -818,17 +897,22 @@
         const candValid = new Uint8Array(ANGLES);
         let bestScore = -Infinity, bestAngle = null, bestMinD = -1, bestIdx = -1;
 
+        // 规则阶段表预测 10 s 后的安全区：用于提前离开将被收缩裁掉的边带/口袋，并避免在其内停驻
+        const futureZ = zoneRectAt(now + 10);
         const evalDir = (angle, isStop) => {
           const ux = isStop ? 0 : Math.cos(angle), uy = isStop ? 0 : Math.sin(angle);
           const vx = ux * TS, vy = uy * TS;
+          // 临近导航航点时按剩余距离收短评估视界，避免 0.6s 评估步长越过航点撞墙/贴墙而卡滞
+          const wpD = nav ? Math.hypot(nav.x - me.x, nav.y - me.y) : Infinity;
+          const evalT = wpD < TS * 0.6 ? Math.max(0.12, wpD / TS) : 0.6;
           if (!isStop) {
             for (let li = 0; li < looks.length; li++) {
-              const t = looks[li];
+              const t = Math.min(looks[li], evalT);
               const px = me.x + vx * t, py = me.y + vy * t;
               if (!inArena(px, py, TANK_R + 2) || findWallRect(wi, px, py, TANK_R + 2)) return { valid: false };
             }
           }
-          const endX = me.x + vx * 0.6, endY = me.y + vy * 0.6;
+          const endX = me.x + vx * evalT, endY = me.y + vy * evalT;
           if (!inArena(endX, endY, TANK_R + 2)) return { valid: false };
 
           // 子弹最小间距（0.7 s 内，所有子弹）
@@ -863,10 +947,15 @@
           } else {
             if (dzEnd < 0) s -= 170;
             else s += 25 * clamp((dzEnd - 22) / 40, -1, 1);
-            // 安全区中央及周围有利地形占位（靠近 home 锚点，形成地形控制）
+            // 安全区中央及周围有利地形占位（靠近 home 锚点，形成地形控制）；拾取途中降低锚点牵引
             const dHomeEnd = Math.hypot(endX - home.x, endY - home.y);
-            s += 36 * clamp((dHomeNow - dHomeEnd) / (TS * 0.6), -1, 1);
-            if (dHomeEnd > 150) s -= Math.min(30, (dHomeEnd - 150) * 0.12);
+            const homeW = (nav && nav.kind === 'pickup') ? 0.4 : 1;
+            s += 36 * homeW * clamp((dHomeNow - dHomeEnd) / (TS * 0.6), -1, 1);
+            if (dHomeEnd > 150) s -= Math.min(30, (dHomeEnd - 150) * 0.12) * homeW;
+            // 未来安全区余量：终点落在 10 s 后圈外重罚，贴近未来圈边也扣分
+            const fmEnd = zoneMargin(endX, endY, futureZ);
+            if (fmEnd < 0) s -= 55;
+            else if (fmEnd < 22) s -= (22 - fmEnd) * 2.5;
           }
           if (nav) {
             const na = Math.atan2(nav.y - me.y, nav.x - me.x);
@@ -876,6 +965,14 @@
             const dNowN = dNear, dEndN = Math.hypot(endX - nearest.x, endY - nearest.y);
             if (dNowN < 180) s += 40 * clamp((dEndN - dNowN) / 60, -1, 1);
             else if (dNowN > 320) s += 40 * clamp((dNowN - dEndN) / 60, -1, 1);
+            // 近距防贴脸：敌方有弹/激光充能且直线可见时，避免把车送到其贴脸必中距离（<92 px 强罚，92~110 轻微）；无弹时仍避免 <45 px 贴身
+            if (dEndN < 92) {
+              const hardThreat = (nearest.ammo || 0) > 0 || (nearest.laserCharges || 0) > 0;
+              if (lineClearWalls(wi, endX, endY, nearest.x, nearest.y)) {
+                if (hardThreat) s -= 46 + (92 - dEndN) * 2.4;
+                else s -= 20 + (92 - dEndN) * 0.9;
+              } else if (dEndN < 45) s -= (45 - dEndN) * 1.0;
+            }
             const theta = Math.atan2(nearest.y - me.y, nearest.x - me.x);
             const sepNow = active && mySide !== 0 && !insideCZ(nearest.x, nearest.y, cz) &&
               ((nearest.x < cz.x) ? -1 : (nearest.x > cz.x + cz.w ? 1 : 0)) !== mySide;
@@ -887,6 +984,18 @@
               if (enemyInsideCZ) s += 35;
               const sepNow = mySide !== 0 && anyEnemyOpposite;
               if (sepNow) s += 6;
+            }
+          }
+          // 敌方持有激光充能：瞬时命中不可靠反应规避，权重上避免停留/走入其直射线，鼓励进掩体
+          if (laserEnemies.length && !desperateReturn) {
+            const lr2 = BS * BULLET_LIFETIME;
+            for (let ei = 0; ei < laserEnemies.length; ei++) {
+              const le = laserEnemies[ei];
+              const dEnd2 = (endX - le.x) * (endX - le.x) + (endY - le.y) * (endY - le.y);
+              const dNow2 = (me.x - le.x) * (me.x - le.x) + (me.y - le.y) * (me.y - le.y);
+              const losEnd = dEnd2 <= lr2 * lr2 && lineClearWalls(wi, le.x, le.y, endX, endY);
+              if (losEnd) s -= 36;
+              else if (dNow2 <= lr2 * lr2 && lineClearWalls(wi, le.x, le.y, me.x, me.y)) s += 18;
             }
           }
           const clrEnd = clearanceAt(wi, endX, endY);
@@ -927,8 +1036,12 @@
 
         // 停止候选（仅满足全部停止条件时参与；规避/回圈/预占位/过障/出框时不允许）
         let stopRes = null;
-        const stopAllowed = !urgent && !zoneFocus && !nav && !crossing && !myInsideCZ &&
-          !desperateReturn && dz0 >= 22 && clearanceMe >= 30 && nearest !== null;
+        const nearStopThreat = nearest !== null && dNear < 110 &&
+          ((nearest.ammo || 0) > 0 || (nearest.laserCharges || 0) > 0) &&
+          lineClearWalls(wi, me.x, me.y, nearest.x, nearest.y);
+        const stopAllowed = !urgent && !zoneFocus && !nav && !crossing && !(active && myInsideCZ) &&
+          !desperateReturn && dz0 >= 22 && clearanceMe >= 30 && nearest !== null &&
+          zoneMargin(me.x, me.y, futureZ) >= 20 && !nearStopThreat;
         if (stopAllowed) {
           const r = evalDir(0, true);
           if (r.valid && r.minD > 40) {
@@ -995,14 +1108,24 @@
         let aim = primary ? Math.atan2(primary.y - me.y, primary.x - me.x) : (moveAngle === null ? me.angle : moveAngle);
         let fire = false;
 
+        // 激光判定：持有充能时下一次开火为瞬时激光；本 tick 移动将拾取充能时同理（引擎先拾取后开火）
+        let pickupNow = false;
+        if (state.pickups && state.pickups.length) {
+          for (let pi = 0; pi < state.pickups.length; pi++) {
+            const p = state.pickups[pi];
+            const dx = shotMe.x - p.x, dy = shotMe.y - p.y;
+            if (dx * dx + dy * dy <= (PICKUP_REACH - 1e-6) * (PICKUP_REACH - 1e-6)) { pickupNow = true; break; }
+          }
+        }
+        const laserShot = (laserNow || (pickupNow && MAX_LASER > 0));
         const hasKillTarget = enemies.some(e => e.hp === 1);
-        const canShoot = me.ammo > 0 && enemies.length > 0 &&
-          (me.ammo > 1 || hasKillTarget) && (now - lastFireTime >= FIRE_COOLDOWN + 0.02 - 1e-9);
+        const canShoot = (laserShot || me.ammo > 0) && enemies.length > 0 &&
+          (laserShot || me.ammo > 1 || hasKillTarget) && (now - lastFireTime >= FIRE_COOLDOWN + 0.02 - 1e-9);
         if (canShoot) {
           // 门控：贴墙、屏障内、己方弹危险、同帧同灭守卫
           let gate = true;
           if (active && shotInsideCZ && !enemyInsideCZ) gate = false;
-          if (mode === 'S' && me.ammo <= 1 && !hasKillTarget) gate = false;
+          if (!laserShot && mode === 'S' && me.ammo <= 1 && !hasKillTarget) gate = false;
 
           // 己方在飞弹：0.8 s 内进入计划轨迹 25 px 内 → 停火
           let ownDanger = false;
@@ -1057,13 +1180,15 @@
             });
             for (let i = 0; i < ordered.length; i++) rankMap.set(ordered[i].id, i);
 
-            // 目标运动预测：仅对前 3 个目标按上一 tick 速度构建提前量轨迹
+            // 目标运动预测：仅对前 3 个目标按上一 tick 速度构建提前量轨迹；激光瞬时命中不设提前量
             const leadById = new Map();
-            for (let ti = 0; ti < ordered.length && ti < 3; ti++) {
-              const tk = ordered[ti];
-              const v = enemyVel.get(tk.id);
-              if (v && (v.vx * v.vx + v.vy * v.vy) > 400) {
-                leadById.set(tk.id, buildLeadPath(wi, tk, v.vx, v.vy, LEAD_TICKS));
+            if (!laserShot) {
+              for (let ti = 0; ti < ordered.length && ti < 3; ti++) {
+                const tk = ordered[ti];
+                const v = enemyVel.get(tk.id);
+                if (v && (v.vx * v.vx + v.vy * v.vy) > 400) {
+                  leadById.set(tk.id, buildLeadPath(wi, tk, v.vx, v.vy, LEAD_TICKS));
+                }
               }
             }
             if (leadById.size) {
@@ -1095,23 +1220,25 @@
               const tk = cand.tank;
               if (cand.hit.hitId === me.id || !tk || !tk.alive) return null;
               const limit = (tk.hp === 1 || targetPinned(tk)) ? 2.5 : 2.0;
-              if (cand.hit.t > limit + 1e-9) return null;
+              if (!laserShot && cand.hit.t > limit + 1e-9) return null;
               const b = cand.hit.bouncesUsed;
               if (b > 1 && !(tk.hp === 1 && b <= 2)) return null;
-              if (me.ammo === 1 && tk.hp > 1) return null;
+              if (!laserShot && me.ammo === 1 && tk.hp > 1) return null;
               if (active && shotInsideCZ) {
-                if (!insideCZ(tk.x, tk.y, cz) || cand.hit.t > 0.8 + 1e-9) return null;
+                if (!insideCZ(tk.x, tk.y, cz) || (!laserShot && cand.hit.t > 0.8 + 1e-9)) return null;
               }
               if (shotClearance < 30 && b > 0) return null;
               if (shotClearance < 20 && tk.hp > 1) return null;
               if ((incomingDmg.get(tk.id) || 0) >= tk.hp) return null;
-              // 运动目标射击置信度：急转向目标只打短飞行时间窗口，减少必然落空的弹药消耗
-              const ev = enemyVel.get(tk.id);
-              if (ev && !(tk.hp === 1 || targetPinned(tk))) {
-                const sp2 = ev.vx * ev.vx + ev.vy * ev.vy;
-                if (sp2 > 900) {
-                  if (cand.hit.t > 1.2) return null;
-                  if (ev.turn > 45 && cand.hit.t > 0.62) return null;
+              // 运动目标射击置信度：仅针对有飞行时间的普通子弹；激光瞬时求解，直接按当前快照命中
+              if (!laserShot) {
+                const ev = enemyVel.get(tk.id);
+                if (ev && !(tk.hp === 1 || targetPinned(tk))) {
+                  const sp2 = ev.vx * ev.vx + ev.vy * ev.vy;
+                  if (sp2 > 900) {
+                    if (cand.hit.t > 1.2) return null;
+                    if (ev.turn > 45 && cand.hit.t > 0.62) return null;
+                  }
                 }
               }
               return {
@@ -1133,9 +1260,13 @@
             const safeBySelf = (a) => {
               const sx = shotMe.x + Math.cos(a) * MUZZLE, sy = shotMe.y + Math.sin(a) * MUZZLE;
               let unsafe = false;
-              runBullet(simShot, sx, sy, Math.cos(a) * BS, Math.sin(a) * BS, BOUNCES, 0, 1.2, false, (x, y, t) => {
-                const sp = selfAt(t);
-                const dx = x - sp[0], dy = y - sp[1];
+              // 激光瞬时求解整条折线（最长 4.0 s），只需与开火瞬间的自车位置比对；普通子弹按 1.2 s 轨迹比对
+              const selfTraceT = laserShot ? BULLET_LIFETIME : 1.2;
+              runBullet(simShot, sx, sy, Math.cos(a) * BS, Math.sin(a) * BS, BOUNCES, 0, selfTraceT, false, (x, y, t) => {
+                let px, py;
+                if (laserShot) { px = shotMe.x; py = shotMe.y; }
+                else { const sp = selfAt(t); px = sp[0]; py = sp[1]; }
+                const dx = x - px, dy = y - py;
                 if (dx * dx + dy * dy <= 25 * 25) { unsafe = true; return false; }
                 return true;
               });
@@ -1161,7 +1292,7 @@
               const nSteps = Math.ceil(0.45 / stepA);
               for (let j = -nSteps; j <= nSteps; j++) {
                 const a = bearing + j * stepA;
-                const hit = traceShotAngle(simShot, a, 2.5);
+                const hit = traceShotAngle(simShot, a, laserShot ? BULLET_LIFETIME : 2.5);
                 if (!hit) continue;
                 const tkHit = state.tanks.find(t => t.id === hit.hitId);
                 const c = consider({ angle: a, hit, absOffset: Math.abs(j * stepA), tank: tkHit });
@@ -1171,10 +1302,10 @@
             accepted = direct.length ? pickFromList(direct) : null;
 
             // 反弹解搜索：无直射解时，用墙体镜像几何生成定向反弹角（直射可行时不浪费算力）
-            if (!accepted && dNear <= 560 && (tick - lastBankTick >= 6) && !(active && shotInsideCZ)) {
+            if (!accepted && (laserShot || dNear <= 560) && (tick - lastBankTick >= 6) && !(active && shotInsideCZ)) {
               lastBankTick = tick;
               const bank = [];
-              const bankMaxT = hasKillTarget ? 2.4 : 1.9;
+              const bankMaxT = laserShot ? 3.2 : (hasKillTarget ? 2.4 : 1.9);
               const seenAng = new Set();
               const testAngles = (a0, baseOff) => {
                 const offs = [0, -0.024, 0.024, -0.055, 0.055];
@@ -1248,7 +1379,7 @@
                   const key = Math.round(a * 400);
                   if (seenAng.has(key)) continue;
                   seenAng.add(key);
-                  const hit = traceShotAngle(simShot, a, hasKillTarget ? 2.0 : 1.7);
+                  const hit = traceShotAngle(simShot, a, laserShot ? 3.0 : (hasKillTarget ? 2.0 : 1.7));
                   if (!hit || hit.hitId === me.id) continue;
                   const tkHit = state.tanks.find(t => t.id === hit.hitId);
                   const c = consider({

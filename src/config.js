@@ -92,11 +92,20 @@
     // 吃鸡式阶段缩圈：等待 -> 在 shrink 秒内匀速缩到 grid -> 保持到下一阶段
     safeZones: [
       { wait: 12, shrink: 10, grid: [1, 1, 10, 6] },
-      { wait: 12, shrink: 10, grid: [2, 2, 8, 4] },
-      { wait: 12, shrink: 10, grid: [3, 3, 6, 2] },
-      { wait: 12, shrink: 10, grid: [4, 3, 4, 2] }
+      { wait: 12, shrink: 10, grid: [3, 2, 6, 4] },
+      { wait: 12, shrink: 10, grid: [4, 3, 4, 2] },
+      { wait: 12, shrink: 10, grid: [5, 3, 2, 2] }
     ],
     zoneDamageInterval: 1.5,
+    // 激光武器拾取物（激光射程/弹射/命中/伤害均直接复用普通子弹参数）
+    pickup: {
+      interval: 30,          // 刷新间隔(s)
+      firstDelay: 15,        // 首刷时间(s)，之后每隔 interval 刷一个
+      maxActive: 1,          // 场上同时存在上限
+      radius: 15,            // 拾取判定半径(距格心)
+      chargesPerPickup: 1,   // 每次拾取获得的激光次数
+      maxLaserCharges: 1     // 单辆坦克最多持有激光次数
+    },
     defaultRoster: ['human', 'ai'],
     defaultSeed: 20261224
   };

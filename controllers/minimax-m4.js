@@ -825,7 +825,7 @@
   TA.registerController({
     id: 'minimax-m4',
     name: 'MiniMax-M4',
-    color: '#ff8a3d',
+    color: '#ff4d4d',
     movementMode: 'free',
     create: createBot
   });

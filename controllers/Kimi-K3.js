@@ -145,7 +145,7 @@
   root.TankArena.registerController({
     id: 'kimi-k3',
     name: 'Kimi-K3',
-    color: '#b388ff',
+    color: '#a855f7',
     movementMode: 'free',
     create(ctx) {
       // ---- 每局状态 ----

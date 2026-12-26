@@ -74,6 +74,10 @@
       this.tanks = [];
       this.bullets = [];
       this.effects = [];
+      this.pickups = [];
+      this.lasers = [];
+      this.pickupTimer = Math.max(0, CFG.pickup.interval - (CFG.pickup.firstDelay ?? 0));
+      this.nextPickupId = 1;
       this.nextBulletId = 1;
       this.zoneState = this.computeZoneState(0);
       this.safeZone = this.zoneState.rect;
@@ -106,7 +110,7 @@
           x: p.x, y: p.y, angle: facing,
           hp: CFG.maxHp, maxHp: CFG.maxHp,
           ammo: CFG.maxAmmo, maxAmmo: CFG.maxAmmo,
-          reloadTimer: 0, fireTimer: 0, zoneTimer: 0,
+          reloadTimer: 0, fireTimer: 0, zoneTimer: 0, laserCharges: 0,
           alive: true, hits: 0, kills: 0, shots: 0, selfHits: 0, zoneDamage: 0, damageTaken: 0,
           controller: ctrl
         });
@@ -167,19 +171,25 @@
           id: tank.id, x: tank.x, y: tank.y, angle: tank.angle,
           hp: tank.hp, maxHp: tank.maxHp, ammo: tank.ammo, maxAmmo: tank.maxAmmo,
           reloadProgress: tank.ammo >= tank.maxAmmo ? 1 : tank.reloadTimer / CFG.reloadInterval,
+          laserCharges: tank.laserCharges,
           alive: tank.alive
         },
         tanks: this.tanks.map(t => ({
-          id: t.id, x: t.x, y: t.y, angle: t.angle, hp: t.hp, ammo: t.ammo, alive: t.alive
+          id: t.id, x: t.x, y: t.y, angle: t.angle, hp: t.hp, ammo: t.ammo,
+          laserCharges: t.laserCharges, alive: t.alive
         })),
         bullets: this.bullets.map(b => ({
           id: b.id, ownerId: b.ownerId, x: b.x, y: b.y, vx: b.vx, vy: b.vy,
           bouncesLeft: b.bouncesLeft
         })),
+        pickups: this.pickups.map(p => ({ id: p.id, x: p.x, y: p.y })),
         config: {
           tankSpeed: CFG.tankSpeed, bulletSpeed: CFG.bulletSpeed,
           bulletBounces: CFG.bulletBounces, maxHp: CFG.maxHp,
-          maxAmmo: CFG.maxAmmo, reloadInterval: CFG.reloadInterval
+          maxAmmo: CFG.maxAmmo, reloadInterval: CFG.reloadInterval,
+          pickupInterval: CFG.pickup.interval, pickupMaxActive: CFG.pickup.maxActive,
+          pickupRadius: CFG.pickup.radius,
+          bulletLifetime: CFG.bulletLifetime, fireCooldown: CFG.fireCooldown
         }
       };
     }
@@ -226,6 +236,88 @@
       this.emitEffect('muzzle', b.x, b.y, tank.color);
     }
 
+    // 激光：沿与普通子弹完全相同的射程/弹射/命中规则瞬时求解整条折线光束
+    fireLaser(tank) {
+      const sub = 1 / (CFG.tickRate * 2);
+      const maxSteps = Math.ceil(CFG.bulletLifetime / sub);
+      const b = {
+        id: this.nextBulletId++,
+        ownerId: tank.id,
+        x: tank.x + Math.cos(tank.angle) * (CFG.tankRadius + 8),
+        y: tank.y + Math.sin(tank.angle) * (CFG.tankRadius + 8),
+        vx: Math.cos(tank.angle) * CFG.bulletSpeed,
+        vy: Math.sin(tank.angle) * CFG.bulletSpeed,
+        bouncesLeft: CFG.bulletBounces,
+        bounceImmune: 0,
+        life: 0,
+        color: tank.color
+      };
+      const points = [{ x: b.x, y: b.y }];
+      for (let i = 0; i < maxSteps; i++) {
+        b.life += sub;
+        b.bounceImmune = Math.max(0, b.bounceImmune - sub);
+        const prev = { x: b.x, y: b.y };
+        const vx0 = b.vx, vy0 = b.vy;
+        b.x += b.vx * sub;
+        b.y += b.vy * sub;
+        const deadBoundary = this.resolveBulletBoundary(b);
+        const deadWall = deadBoundary ? false : this.resolveBulletBarriers(b, prev);
+        if (deadBoundary || deadWall) { points.push({ x: b.x, y: b.y }); break; }
+        if (b.vx !== vx0 || b.vy !== vy0) points.push({ x: b.x, y: b.y });
+        if (this.resolveBulletTanks(b)) { points.push({ x: b.x, y: b.y }); break; }
+      }
+      const last = points[points.length - 1];
+      if (last.x !== b.x || last.y !== b.y) points.push({ x: b.x, y: b.y });
+      this.lasers.push({ points, color: tank.color, age: 0, life: 0.35 });
+      tank.laserCharges -= 1;
+      tank.fireTimer = CFG.fireCooldown;
+      tank.shots += 1;
+      this.emitEffect('muzzle', points[0].x, points[0].y, tank.color);
+      this.onEvent('laser', { tank, points });
+    }
+
+    // 在当前安全区内的可通行、未占用格心随机刷新激光拾取物
+    spawnPickup() {
+      const z = this.safeZone;
+      const pr = CFG.pickup.radius;
+      const cands = [];
+      for (let gy = 0; gy < CFG.ROWS; gy++) {
+        for (let gx = 0; gx < CFG.COLS; gx++) {
+          const x = (gx + 0.5) * CFG.CELL, y = (gy + 0.5) * CFG.CELL;
+          if (x < z.x + pr || x > z.x + z.w - pr || y < z.y + pr || y > z.y + z.h - pr) continue;
+          let walkable = true;
+          for (const r of WALL_RECTS) {
+            if (circleRectHit(x, y, CFG.tankRadius + 2, r)) { walkable = false; break; }
+          }
+          if (!walkable) continue;
+          if (this.tanks.some(t => t.alive && Math.hypot(t.x - x, t.y - y) < CFG.tankRadius + pr + 4)) continue;
+          if (this.pickups.some(p => Math.hypot(p.x - x, p.y - y) < pr * 2 + 4)) continue;
+          cands.push({ x, y });
+        }
+      }
+      if (!cands.length) return false;
+      const c = cands[Math.floor(this.rng() * cands.length)];
+      const pickup = { id: this.nextPickupId++, x: c.x, y: c.y, age: 0 };
+      this.pickups.push(pickup);
+      this.onEvent('pickupSpawn', { pickup });
+      return true;
+    }
+
+    checkPickup(tank) {
+      if (!tank.alive) return;
+      const r = CFG.pickup.radius + CFG.tankRadius;
+      for (let i = this.pickups.length - 1; i >= 0; i--) {
+        const p = this.pickups[i];
+        if ((tank.x - p.x) ** 2 + (tank.y - p.y) ** 2 <= r * r) {
+          tank.laserCharges = Math.min(CFG.pickup.maxLaserCharges,
+            tank.laserCharges + CFG.pickup.chargesPerPickup);
+          this.pickups.splice(i, 1);
+          this.emitEffect('pickup', p.x, p.y, '#7ef2ff');
+          this.onEvent('pickup', { tank, pickup: p });
+        }
+      }
+    }
+
     step(dt = 1 / CFG.tickRate) {
       if (this.phase !== 'running') {
         this.updateEffects(dt);
@@ -235,6 +327,24 @@
       this.time += dt;
       this.zoneState = this.computeZoneState(this.time);
       this.safeZone = this.zoneState.rect;
+
+      // 激光拾取物：清理越界、按间隔刷新
+      const pc = CFG.pickup;
+      const z0 = this.safeZone;
+      for (let i = this.pickups.length - 1; i >= 0; i--) {
+        const p = this.pickups[i];
+        if (p.x < z0.x + pc.radius || p.x > z0.x + z0.w - pc.radius ||
+            p.y < z0.y + pc.radius || p.y > z0.y + z0.h - pc.radius) this.pickups.splice(i, 1);
+      }
+      this.pickupTimer += dt;
+      if (this.pickupTimer + 1e-9 >= pc.interval) {
+        if (this.pickups.length < pc.maxActive) {
+          this.pickupTimer -= pc.interval;
+          this.spawnPickup();
+        } else {
+          this.pickupTimer = pc.interval;
+        }
+      }
 
       // 1. 控制器决策与坦克移动/装填/射击
       for (const tank of this.tanks) {
@@ -256,6 +366,7 @@
         }
         if (action.aim !== null) tank.angle = is8 ? quantizeAngle(action.aim) : action.aim;
         else if (moveAngle !== null) tank.angle = moveAngle;
+        this.checkPickup(tank);
 
         tank.fireTimer = Math.max(0, tank.fireTimer - dt);
         if (tank.ammo < tank.maxAmmo) {
@@ -267,7 +378,10 @@
         } else {
           tank.reloadTimer = 0;
         }
-        if (action.fire && tank.fireTimer <= 0 && tank.ammo > 0) this.fire(tank);
+        if (action.fire && tank.fireTimer <= 0 && (tank.ammo > 0 || tank.laserCharges > 0)) {
+          if (tank.laserCharges > 0) this.fireLaser(tank);
+          else this.fire(tank);
+        }
       }
 
       // 坦克间软分离
@@ -426,6 +540,11 @@
         this.effects[i].age += dt;
         if (this.effects[i].age >= this.effects[i].life) this.effects.splice(i, 1);
       }
+      for (let i = this.lasers.length - 1; i >= 0; i--) {
+        this.lasers[i].age += dt;
+        if (this.lasers[i].age >= this.lasers[i].life) this.lasers.splice(i, 1);
+      }
+      for (const p of this.pickups) p.age += dt;
     }
   }
 

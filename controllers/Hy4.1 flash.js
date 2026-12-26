@@ -3,7 +3,7 @@
   const TA = root.TankArena = root.TankArena || {};
   const CFG = TA.CONFIG;
 
-  // Hy4.1 flash v3：全时域弹道硬规避 + 横移走位 + 直射/反弹解搜索
+  // Hy4.1 flash v4：全时域弹道硬规避 + 横移走位 + 直射/反弹解搜索 + 激光拾取适配
   const clamp = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
   const angleDiff = (a, b) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
   const BULLET_R = CFG.bulletRadius;
@@ -81,9 +81,10 @@
         const pt = Math.min(t, predCap || 0);
         const ex = clamp(enemy.x + (ev ? ev.vx : 0) * pt, TANK_R, CFG.arenaWidth - TANK_R);
         const ey = clamp(enemy.y + (ev ? ev.vy : 0) * pt, TANK_R, CFG.arenaHeight - TANK_R);
-        if ((b.x - ex) ** 2 + (b.y - ey) ** 2 <= HIT_R * HIT_R) {
-        return { safe: true, hitEnemy: true, time: t,
-          bounces: CFG.bulletBounces - b.bouncesLeft };
+        if ((b.x - enemy.x) ** 2 + (b.y - enemy.y) ** 2 <= HIT_R * HIT_R ||
+            (b.x - ex) ** 2 + (b.y - ey) ** 2 <= (HIT_R - 1.5) ** 2) {
+          return { safe: true, hitEnemy: true, time: t,
+            bounces: CFG.bulletBounces - b.bouncesLeft };
         }
       }
     }
@@ -155,9 +156,10 @@
     movementMode: 'free',
     create() {
       let wallRects = null;
-      let lastFire = -10, lastBankTick = -100, lastMove = 0;
+      let lastFire = -10, lastFireTick = -999, lastBankTick = -100, lastMove = 0, lockMove = null;
       let prevPos = new Map(), evSmooth = { vx: 0, vy: 0 };
       let flowCache = { key: '', dirs: null };
+      let pickupFlowCache = { key: '', dirs: null };
 
       return {
         decide(state) {
@@ -165,6 +167,7 @@
             if (!wallRects) {
               wallRects = buildWallRects(state.walls);
             }
+            const forcedMove = lockMove; lockMove = null;
             const me = state.self;
             const z = state.safeZone;
             const zcx = z.x + z.w / 2, zcy = z.y + z.h / 2;
@@ -186,17 +189,41 @@
             for (const t of state.tanks) prevPos.set(t.id, { x: t.x, y: t.y, time: state.time });
             const toEnemy = enemy ? Math.atan2(enemy.y - me.y, enemy.x - me.x) : lastMove;
 
+            // 激光拾取物：仅在安全区内且无 laserCharges 时顺路争取
+            const pickups = Array.isArray(state.pickups) ? state.pickups : [];
+            let pickup = null, pickupDist = 999;
+            if (!(me.laserCharges > 0)) {
+              for (const p of pickups) {
+                if (p.x < z.x || p.x > z.x + z.w || p.y < z.y || p.y > z.y + z.h) continue;
+                const d = Math.hypot(p.x - me.x, p.y - me.y);
+                if (d < pickupDist) { pickupDist = d; pickup = p; }
+              }
+            }
+            let pickupDir = null;
+            if (pickup) {
+              const pKey = `${Math.floor(pickup.x / CFG.CELL)},${Math.floor(pickup.y / CFG.CELL)}`;
+              if (pickupFlowCache.key !== pKey) {
+                pickupFlowCache = { key: pKey, dirs: buildFlow(pickup.x, pickup.y, wallRects) };
+              }
+              const pgx = clamp(Math.floor(me.x / CFG.CELL), 0, CFG.COLS - 1);
+              const pgy = clamp(Math.floor(me.y / CFG.CELL), 0, CFG.ROWS - 1);
+              const d = pickupFlowCache.dirs[pgy][pgx];
+              pickupDir = typeof d === 'number' ? d : Math.atan2(pickup.y - me.y, pickup.x - me.x);
+            }
+
             // 采样所有可见子弹未来 1.0 s 轨迹（覆盖 420 px 对射全程）
             const paths = [];
             for (const b of state.bullets) {
               if (Math.hypot(b.x - me.x, b.y - me.y) > 680) continue;
               const pts = samplePath(b, state, wallRects, 1.5);
-              if (pts.length) paths.push(pts);
+              if (pts.length) paths.push({ pts, own: b.ownerId === me.id });
             }
 
             const distToEdge = Math.min(me.x - z.x, z.x + z.w - me.x, me.y - z.y, z.y + z.h - me.y);
             const outside = distToEdge < 36;
-            const zoneUrgent = outside || distToEdge / CFG.tankSpeed < 2.5;
+            // 仅在区外或「正在收缩且距边 <1.2s」时回区，避免中心安全区内被回区锁死
+            const zoneUrgent = outside ||
+              (state.zonePhase === 'shrink' && distToEdge / CFG.tankSpeed < 1.2);
             const tGx = clamp(Math.floor(zcx / CFG.CELL), 0, CFG.COLS - 1);
             const tGy = clamp(Math.floor(zcy / CFG.CELL), 0, CFG.ROWS - 1);
             const fKey = `${tGx},${tGy}`;
@@ -229,9 +256,10 @@
 
               // 硬规避：沿 a 移动的未来轨迹与任一子弹轨迹距离小于命中阈值则否决
               let danger = false;
-              const safeR2 = (HIT_R + 7) ** 2;
-              for (const pts of paths) {
-                for (const pt of pts) {
+              const recentFire = state.tick - lastFireTick <= 9;
+              for (const path of paths) {
+                const safeR2 = (recentFire && path.own) ? (HIT_R + 12) ** 2 : (HIT_R + 7) ** 2;
+                for (const pt of path.pts) {
                   const sx = me.x + vx * CFG.tankSpeed * pt.t;
                   const sy = me.y + vy * CFG.tankSpeed * pt.t;
                   if ((sx - pt.x) ** 2 + (sy - pt.y) ** 2 < safeR2) { danger = true; break; }
@@ -244,25 +272,32 @@
               else {
                 s += Math.abs(Math.sin(angleDiff(a, toEnemy))) * 20; // 横移为主，避免迎弹直线
                 if (distEnemy > 340) s += Math.cos(angleDiff(a, toEnemy)) * 12;
-                else if (distEnemy < 130) s += Math.cos(angleDiff(a, toEnemy + Math.PI)) * 22;
+                else if (distEnemy < 130) s += Math.cos(angleDiff(a, toEnemy + Math.PI)) * 42;
+                if (pickup && pickupDir !== null) {
+                  // 流场导航到拾取物，权重高于横移/射界，低于硬规避/避墙/回区
+                  s += Math.cos(angleDiff(a, pickupDir)) * (55 + 15 * (1 - Math.min(1, pickupDist / 600)));
+                }
               }
               if (enemy && s > -50 && lineClear(px, py, enemy.x, enemy.y, wallRects)) s += 20;
               s += Math.cos(angleDiff(a, lastMove)) * 3;
               if (s > bestScore) { bestScore = s; bestAngle = a; }
             }
+            // 开火后一拍保持移动方向，避免变向撞上自己刚发射的弹
+            if (forcedMove !== null) bestAngle = forcedMove;
             lastMove = bestAngle;
 
             // 2. 瞄准与射击：直射优先 + 节流全周反弹解，严格自伤校验
             const ownBulletNear = state.bullets.some(b => b.ownerId === me.id &&
               Math.hypot(b.x - me.x, b.y - me.y) < 80 &&
               ((me.x - b.x) * b.vx + (me.y - b.y) * b.vy) > 0);
-            const ammoKeep = me.ammo === 1 && enemy && me.hp > enemy.hp;
-            const ready = me.ammo > 0 && !ammoKeep && !ownBulletNear &&
+            const hasLaser = (me.laserCharges || 0) > 0;
+            const ammoKeep = !hasLaser && me.ammo === 1 && enemy && me.hp > enemy.hp;
+            const ready = (me.ammo > 0 || hasLaser) && !ammoKeep && !ownBulletNear &&
                           state.time - lastFire >= CFG.fireCooldown + 0.03;
             let aim = toEnemy;
             let fire = false;
             if (ready && enemy) {
-              const step = Math.min(0.025, Math.atan2(HIT_R * 0.6, Math.max(80, distEnemy)));
+              const step = Math.min(0.02, Math.atan2(HIT_R * 0.6, Math.max(80, distEnemy)));
               const evalAngle = a => {
                 // 禁止贴墙开火：炮口前方 96px 内遇墙极易反弹自伤
                 const mx = me.x + Math.cos(a) * (TANK_R + 8);
@@ -283,14 +318,21 @@
                   bouncesLeft: CFG.bulletBounces,
                   bounceImmune: 0
                 };
-                const r = simulate(b, state, wallRects, me, enemy,
-                  Math.ceil(CFG.bulletLifetime / SIM_DT), ev, 0.45);
+                const simSelf = hasLaser
+                  ? { x: me.x + Math.cos(bestAngle) * CFG.tankSpeed / CFG.tickRate,
+                      y: me.y + Math.sin(bestAngle) * CFG.tankSpeed / CFG.tickRate }
+                  : me;
+                const r = simulate(b, state, wallRects, simSelf, enemy,
+                  Math.ceil(CFG.bulletLifetime / SIM_DT), ev, 1.2);
                 return { angle: a, ok: r.safe && r.hitEnemy,
                   bounces: CFG.bulletBounces - b.bouncesLeft, time: r.time };
               };
               let best = null;
               const consider = c => {
-                if (!c.ok || c.bounces > 2 || c.time > (c.bounces > 0 ? 1.1 : 0.8)) return;
+                // 激光瞬时且不耗弹药，适度放宽时间门槛；普通子弹规则不变
+                const limitT = hasLaser ? (c.bounces > 0 ? 1.6 : 1.2)
+                                        : (c.bounces > 0 ? 1.3 : 1.0);
+                if (!c.ok || c.bounces > (hasLaser ? 1 : 2) || c.time > limitT) return;
                 const cost = c.time * (c.bounces > 0 ? 0.75 : 1);
                 if (!best || cost < best.cost - 0.03 ||
                     (Math.abs(cost - best.cost) <= 0.03 && c.bounces < best.bounces)) {
@@ -311,19 +353,24 @@
                   vy: Math.sin(best.angle) * CFG.bulletSpeed,
                   bouncesLeft: CFG.bulletBounces, bounceImmune: 0
                 };
-                const pts = samplePath(nb, state, wallRects, 0.9);
-                const mvx = Math.cos(bestAngle), mvy = Math.sin(bestAngle);
-                const sr2 = (HIT_R + 4) ** 2;
+                // 激光瞬时完成，发射后移动不会再撞上它，仅普通子弹需前瞻自身轨迹
                 let selfDanger = false;
-                for (const pt of pts) {
-                  const sx = me.x + mvx * CFG.tankSpeed * pt.t;
-                  const sy = me.y + mvy * CFG.tankSpeed * pt.t;
-                  if ((sx - pt.x) ** 2 + (sy - pt.y) ** 2 <= sr2) { selfDanger = true; break; }
+                if (!hasLaser) {
+                  const pts = samplePath(nb, state, wallRects, 0.9);
+                  const mvx = Math.cos(bestAngle), mvy = Math.sin(bestAngle);
+                  const sr2 = (HIT_R + 4) ** 2;
+                  for (const pt of pts) {
+                    const sx = me.x + mvx * CFG.tankSpeed * pt.t;
+                    const sy = me.y + mvy * CFG.tankSpeed * pt.t;
+                    if ((sx - pt.x) ** 2 + (sy - pt.y) ** 2 <= sr2) { selfDanger = true; break; }
+                  }
                 }
                 if (!selfDanger) {
                   aim = best.angle;
                   fire = true;
                   lastFire = state.time;
+                  lastFireTick = state.tick;
+                  if (!hasLaser) lockMove = bestAngle;
                 }
               }
             }

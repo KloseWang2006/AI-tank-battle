@@ -51,9 +51,11 @@
       this.drawSafeZone(ctx, engine.safeZone, engine.time, engine.zoneState);
       this.drawCenterZone(ctx, CFG.centerZone, engine.time);
       ctx.drawImage(this.wallsCache, 0, 0, W, H);
+      this.drawPickups(ctx, engine.pickups, engine.time);
       this.drawEffects(ctx, engine.effects, 'under');
       for (const tank of engine.tanks) if (tank.alive) this.drawTank(ctx, tank, engine.safeZone, engine.time);
       for (const b of engine.bullets) this.drawBullet(ctx, b);
+      this.drawLasers(ctx, engine.lasers);
       this.drawEffects(ctx, engine.effects, 'over');
     }
 
@@ -153,6 +155,56 @@
         ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
       }
       ctx.restore();
+    }
+
+    drawPickups(ctx, pickups, time) {
+      for (const p of pickups) {
+        const pulse = 0.5 + 0.5 * Math.sin(time * 5 + p.id);
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.shadowColor = '#7ef2ff';
+        ctx.shadowBlur = 12 + pulse * 8;
+        ctx.strokeStyle = `rgba(126,242,255,${0.35 + pulse * 0.35})`;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.arc(0, 0, 16 + pulse * 3, 0, Math.PI * 2); ctx.stroke();
+        ctx.fillStyle = '#123a4a';
+        ctx.strokeStyle = '#7ef2ff';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(0, -12); ctx.lineTo(12, 0); ctx.lineTo(0, 12); ctx.lineTo(-12, 0);
+        ctx.closePath(); ctx.fill(); ctx.stroke();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(-6, 0); ctx.lineTo(6, 0); ctx.stroke();
+        ctx.fillStyle = '#7ef2ff';
+        ctx.beginPath(); ctx.arc(0, 0, 2.5, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    drawLasers(ctx, lasers) {
+      for (const l of lasers) {
+        if (l.points.length < 2) continue;
+        const a = Math.max(0, 1 - l.age / l.life);
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        const stroke = (width, color, alpha) => {
+          ctx.strokeStyle = color;
+          ctx.lineWidth = width;
+          ctx.globalAlpha = alpha * a;
+          ctx.beginPath();
+          ctx.moveTo(l.points[0].x, l.points[0].y);
+          for (let i = 1; i < l.points.length; i++) ctx.lineTo(l.points[i].x, l.points[i].y);
+          ctx.stroke();
+        };
+        ctx.shadowColor = '#7ef2ff';
+        ctx.shadowBlur = 18;
+        stroke(14, '#7ef2ff', 0.22);
+        stroke(6, l.color, 0.75);
+        stroke(2, '#ffffff', 0.95);
+        ctx.restore();
+      }
     }
 
     drawWalls(ctx) {
@@ -357,6 +409,7 @@
           <div class="metric-label">弹药 <span class="ammo-text"></span></div>
           <div class="pips ammo-pips"></div>
           <div class="stat-line"></div>
+          <div class="laser-badge" hidden>激光就绪 · 下次射击发射</div>
           <div class="state-badge">作战中</div>`;
         panel.appendChild(card);
         const hpBox = card.querySelector('.hp-pips');
@@ -381,7 +434,8 @@
           amPips,
           statEl: card.querySelector('.stat-line'),
           badgeEl: card.querySelector('.state-badge'),
-          prev: { name: null, hp: null, maxHp: t.maxHp, ammo: null, maxAmmo: t.maxAmmo, stat: null, alive: null }
+          laserEl: card.querySelector('.laser-badge'),
+          prev: { name: null, hp: null, maxHp: t.maxHp, ammo: null, maxAmmo: t.maxAmmo, stat: null, alive: null, laser: null }
         });
       });
     }
@@ -439,6 +493,10 @@
           p.alive = t.alive;
           ref.badgeEl.textContent = t.alive ? '作战中' : '已淘汰';
           ref.badgeEl.className = 'state-badge' + (t.alive ? '' : ' dead');
+        }
+        if (t.laserCharges !== p.laser) {
+          p.laser = t.laserCharges;
+          ref.laserEl.hidden = !(t.laserCharges > 0);
         }
       });
       if (e.phase === 'ended' && !this.lastShown) {

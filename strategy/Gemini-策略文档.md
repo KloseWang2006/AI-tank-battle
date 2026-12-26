@@ -1,6 +1,6 @@
 # 坦克大战 · Gemini 操作模型策略文档
 
-> 对应控制器：`controllers/Gemini.js`（`id: 'gemini'`，显示名：`Gemini`，涂装：`#4f8cff`，`movementMode: 'free'`）
+> 对应控制器：`controllers/Gemini.js`（`id: 'gemini'`，显示名：`Gemini`，涂装：`#ffd93d`，`movementMode: 'free'`）
 > 依据：`规则介绍.md`、`计划.md` 及引擎实现（`src/config.js`、`src/engine.js`、`src/controller.js`）
 > 适用范围：确定性 60 Hz 固定步长竞技场，支持 1v1 及多人（N 辆）同场对战。
 

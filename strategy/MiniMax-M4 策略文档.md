@@ -375,6 +375,6 @@
 
 ## 15. 落地约定
 
-- 策略实现文件：`controllers/minimax-m4.js`（已创建），`id: 'minimax-m4'`，`name: 'MiniMax-M4'`，`color: '#ff8a3d'`，`movementMode: 'free'`。
+- 策略实现文件：`controllers/minimax-m4.js`（已创建），`id: 'minimax-m4'`，`name: 'MiniMax-M4'`，`color: '#ff4d4d'`，`movementMode: 'free'`。
 - 接入方式按 `规则介绍.md` §1：运行时 `TankArena.setController('ai', def)` 或 `TankArena.start({ roster: ['minimax-m4', 'ai'] })`；若要在页面加载时直接注册，需在 `index.html` 中于 `src/config.js` 之后、内联启动脚本之前加入一行 `<script src="controllers/minimax-m4.js"></script>`（本次未改动 `index.html`，保持"只创建自己的文件"）。
 - 本文档与该 JS 不修改任何既有文件，不引用其他模型的策略实现。

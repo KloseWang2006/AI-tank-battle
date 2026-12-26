@@ -342,7 +342,7 @@
   TA.registerController({
     id: 'gemini',
     name: 'Gemini',
-    color: '#4f8cff',
+    color: '#ffd93d',
     movementMode: 'free',
     create(ctx) {
       const cfg = (ctx && ctx.config) || {};
