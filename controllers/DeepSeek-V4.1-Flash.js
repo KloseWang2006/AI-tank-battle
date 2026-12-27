@@ -609,6 +609,7 @@
         const TS = cfg.tankSpeed || CFG.tankSpeed;
         const BS = cfg.bulletSpeed || CFG.bulletSpeed;
         const BOUNCES = cfg.bulletBounces != null ? cfg.bulletBounces : CFG.bulletBounces;
+        const LS = cfg.laserSpeed || CFG.laserSpeed || BS * 4;
         const MAX_AMMO = cfg.maxAmmo || CFG.maxAmmo;
         const z = state.safeZone;
         const cz = state.centerZone;
@@ -623,9 +624,9 @@
           cz, active, bs: BS, bouncesInit: BOUNCES, lifetime: BULLET_LIFETIME,
           immuneTime: IMMUNE_TIME, tanks: state.tanks, meId: me.id, me
         };
-        // 激光无存活时间上限：走完全部弹射后撞墙/边界/命中才消失。
-        // 仿真时间视界按最坏路径 (弹射数+1) 段 × 场地对角线 / 弹速 估算（仿真遇墙/命中会提前结束）。
-        const LASER_MAX_T = ((BOUNCES + 1) * Math.hypot(sim.W, sim.H)) / BS + 0.2;
+        // 激光高速飞行（LS=4×弹速）：无存活时间上限，走完全部弹射后撞墙/边界/命中才消失。
+        // 仿真时间视界按最坏路径 (弹射数+1) 段 × 场地对角线 / 激光速度 估算（仿真遇墙/命中会提前结束）。
+        const LASER_MAX_T = ((BOUNCES + 1) * Math.hypot(sim.W, sim.H)) / LS + 0.2;
 
         // 进度记录（用于僵持判定）：仅以可观测的 HP 变化为进展
         let hpSig = 0;
@@ -697,6 +698,26 @@
               }
             });
           bulletData.push({ id: b.id, ownerId: b.ownerId, pts, tti });
+        }
+        // 在飞激光光束同样作为威胁源（高速飞行 4×弹速、弹射规则同子弹；威胁评估只需 0.85 s 视界）
+        if (state.lasers && state.lasers.length) {
+          const simLaser = Object.assign({}, sim, { bs: LS, lifetime: Infinity });
+          for (let i = 0; i < state.lasers.length; i++) {
+            const l = state.lasers[i];
+            if (!l || l.alive === false) continue;
+            const pts = [];
+            let tti = Infinity;
+            runBullet(
+              simLaser, l.x, l.y, l.vx, l.vy, l.bouncesLeft, 0, 0.85, false,
+              (x, y, t) => {
+                if (t <= 0.8 + 1e-9) pts.push(x, y);
+                if (tti === Infinity) {
+                  const dx = x - me.x, dy = y - me.y;
+                  if (dx * dx + dy * dy <= HIT_R2) tti = t;
+                }
+              });
+            bulletData.push({ id: l.id, ownerId: l.ownerId, pts, tti });
+          }
         }
         let urgent = false;
         for (let i = 0; i < bulletData.length; i++) if (bulletData[i].tti <= 0.45) { urgent = true; break; }
@@ -989,9 +1010,9 @@
               if (sepNow) s += 6;
             }
           }
-          // 敌方持有激光充能：瞬时命中不可靠反应规避，权重上避免停留/走入其直射线，鼓励进掩体
+          // 敌方持有激光充能：其光束高速但仍需飞行时间，避免停留/走入其直射线（权重较瞬时版下调，实际在飞光束按威胁源规避）
           if (laserEnemies.length && !desperateReturn) {
-            const lr2 = BS * LASER_MAX_T;
+            const lr2 = LS * LASER_MAX_T;
             for (let ei = 0; ei < laserEnemies.length; ei++) {
               const le = laserEnemies[ei];
               const dEnd2 = (endX - le.x) * (endX - le.x) + (endY - le.y) * (endY - le.y);
@@ -1167,7 +1188,7 @@
 
           if (gate) {
             const simShot = {
-              W: sim.W, H: sim.H, wallIdx: wi, centerRects, cz, active, bs: BS,
+              W: sim.W, H: sim.H, wallIdx: wi, centerRects, cz, active, bs: laserShot ? LS : BS,
               bouncesInit: BOUNCES, lifetime: laserShot ? Infinity : BULLET_LIFETIME, immuneTime: IMMUNE_TIME,
               meId: me.id, me: shotMe,
               tanks: state.tanks.map(t => t.id === me.id
@@ -1183,15 +1204,13 @@
             });
             for (let i = 0; i < ordered.length; i++) rankMap.set(ordered[i].id, i);
 
-            // 目标运动预测：仅对前 3 个目标按上一 tick 速度构建提前量轨迹；激光瞬时命中不设提前量
+            // 目标运动预测：对前 3 个目标按上一 tick 速度构建提前量轨迹（激光有飞行时间，与子弹同样需要提前量）
             const leadById = new Map();
-            if (!laserShot) {
-              for (let ti = 0; ti < ordered.length && ti < 3; ti++) {
-                const tk = ordered[ti];
-                const v = enemyVel.get(tk.id);
-                if (v && (v.vx * v.vx + v.vy * v.vy) > 400) {
-                  leadById.set(tk.id, buildLeadPath(wi, tk, v.vx, v.vy, LEAD_TICKS));
-                }
+            for (let ti = 0; ti < ordered.length && ti < 3; ti++) {
+              const tk = ordered[ti];
+              const v = enemyVel.get(tk.id);
+              if (v && (v.vx * v.vx + v.vy * v.vy) > 400) {
+                leadById.set(tk.id, buildLeadPath(wi, tk, v.vx, v.vy, LEAD_TICKS));
               }
             }
             if (leadById.size) {
@@ -1210,6 +1229,14 @@
               const h0 = runBullet(simShot, b0.x, b0.y, b0.vx, b0.vy, b0.bouncesLeft, 0, 1.1, true, null);
               if (h0 && h0.hitId !== me.id) incomingDmg.set(h0.hitId, (incomingDmg.get(h0.hitId) || 0) + 1);
             }
+            if (state.lasers && state.lasers.length) {
+              for (let li = 0; li < state.lasers.length; li++) {
+                const l0 = state.lasers[li];
+                if (!l0 || l0.ownerId !== me.id) continue;
+                const h0 = runBullet(simShot, l0.x, l0.y, l0.vx, l0.vy, l0.bouncesLeft, 0, 0.8, true, null);
+                if (h0 && h0.hitId !== me.id) incomingDmg.set(h0.hitId, (incomingDmg.get(h0.hitId) || 0) + 1);
+              }
+            }
 
             const pinnedCache = new Map();
             const targetPinned = (tk) => {
@@ -1223,7 +1250,7 @@
               const tk = cand.tank;
               if (cand.hit.hitId === me.id || !tk || !tk.alive) return null;
               const limit = (tk.hp === 1 || targetPinned(tk)) ? 2.5 : 2.0;
-              if (!laserShot && cand.hit.t > limit + 1e-9) return null;
+              if (cand.hit.t > limit + 1e-9) return null;
               const b = cand.hit.bouncesUsed;
               if (b > 1 && !(tk.hp === 1 && b <= 2)) return null;
               if (!laserShot && me.ammo === 1 && tk.hp > 1) return null;
@@ -1233,8 +1260,8 @@
               if (shotClearance < 30 && b > 0) return null;
               if (shotClearance < 20 && tk.hp > 1) return null;
               if ((incomingDmg.get(tk.id) || 0) >= tk.hp) return null;
-              // 运动目标射击置信度：仅针对有飞行时间的普通子弹；激光瞬时求解，直接按当前快照命中
-              if (!laserShot) {
+              // 运动目标射击置信度（激光与子弹同用：二者都有飞行时间，命中依赖提前量预测）
+              {
                 const ev = enemyVel.get(tk.id);
                 if (ev && !(tk.hp === 1 || targetPinned(tk))) {
                   const sp2 = ev.vx * ev.vx + ev.vy * ev.vy;
@@ -1263,12 +1290,12 @@
             const safeBySelf = (a) => {
               const sx = shotMe.x + Math.cos(a) * MUZZLE, sy = shotMe.y + Math.sin(a) * MUZZLE;
               let unsafe = false;
-              // 激光瞬时求解整条折线（无存活时间上限，走完全部弹射后撞墙/边界消失），只需与开火瞬间的自车位置比对；普通子弹按 1.2 s 轨迹比对
+              // 激光有飞行时间（LS=4×弹速，无存活时间上限）：整条折线按时间逐点与自车计划位置 selfAt(t) 比对，防止弹回自伤/追尾自伤；普通子弹按 1.2 s 轨迹比对
               const selfTraceT = laserShot ? LASER_MAX_T : 1.2;
-              runBullet(simShot, sx, sy, Math.cos(a) * BS, Math.sin(a) * BS, BOUNCES, 0, selfTraceT, false, (x, y, t) => {
-                let px, py;
-                if (laserShot) { px = shotMe.x; py = shotMe.y; }
-                else { const sp = selfAt(t); px = sp[0]; py = sp[1]; }
+              const shotSpeed = laserShot ? LS : BS;
+              runBullet(simShot, sx, sy, Math.cos(a) * shotSpeed, Math.sin(a) * shotSpeed, BOUNCES, 0, selfTraceT, false, (x, y, t) => {
+                const sp = selfAt(t);
+                const px = sp[0], py = sp[1];
                 const dx = x - px, dy = y - py;
                 if (dx * dx + dy * dy <= 25 * 25) { unsafe = true; return false; }
                 return true;
@@ -1328,7 +1355,7 @@
               for (let ti = 0; ti < ordered.length && ti < 2; ti++) {
                 const tk = ordered[ti];
                 const cand = [];
-                collectBankAngles(wallLines, shotMe.x, shotMe.y, tk.x, tk.y, BS * bankMaxT, cand, false);
+                collectBankAngles(wallLines, shotMe.x, shotMe.y, tk.x, tk.y, (laserShot ? LS : BS) * bankMaxT, cand, false);
                 for (let i = 0; i < cand.length; i++) {
                   const c = cand[i];
                   if (!segmentClear(wi, shotMe.x, shotMe.y, c.px, c.py, 11)) continue;
@@ -1352,7 +1379,7 @@
                 for (let ti = 0; ti < ordered.length && ti < 2; ti++) {
                   const tk = ordered[ti];
                   if (tk.hp !== 1) continue;
-                  collectBankAngles(wallLines, shotMe.x, shotMe.y, tk.x, tk.y, BS * bankMaxT, cand2, true);
+                  collectBankAngles(wallLines, shotMe.x, shotMe.y, tk.x, tk.y, (laserShot ? LS : BS) * bankMaxT, cand2, true);
                   for (let i = 0; i < cand2.length; i++) {
                     const c = cand2[i];
                     if (!segmentClear(wi, shotMe.x, shotMe.y, c.px, c.py, 11)) continue;

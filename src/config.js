@@ -85,7 +85,8 @@
     bulletBounces: 3,
     bulletLifetime: 3.0,
     bounceImmune: 0.05,
-    tankSpeed: 135,
+    laserSpeed: 1680,        // 激光光束飞行速度(px/s) = 4 × bulletSpeed
+    tankSpeed: 120,
     tankRadius: 15,
     // 初始安全区 = 地图外圈格子边界（全图），开局全地图可活动
     initialZoneGrid: [0, 0, COLS, ROWS],

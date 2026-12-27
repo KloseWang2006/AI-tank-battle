@@ -183,13 +183,18 @@
           bouncesLeft: b.bouncesLeft
         })),
         pickups: this.pickups.map(p => ({ id: p.id, x: p.x, y: p.y })),
+        lasers: this.lasers.filter(l => l.alive).map(l => ({
+          id: l.id, ownerId: l.ownerId, x: l.x, y: l.y, vx: l.vx, vy: l.vy,
+          bouncesLeft: l.bouncesLeft
+        })),
         config: {
           tankSpeed: CFG.tankSpeed, bulletSpeed: CFG.bulletSpeed,
           bulletBounces: CFG.bulletBounces, maxHp: CFG.maxHp,
           maxAmmo: CFG.maxAmmo, reloadInterval: CFG.reloadInterval,
           pickupInterval: CFG.pickup.interval, pickupMaxActive: CFG.pickup.maxActive,
           pickupRadius: CFG.pickup.radius,
-          bulletLifetime: CFG.bulletLifetime, fireCooldown: CFG.fireCooldown
+          bulletLifetime: CFG.bulletLifetime, fireCooldown: CFG.fireCooldown,
+          laserSpeed: CFG.laserSpeed
         }
       };
     }
@@ -236,44 +241,63 @@
       this.emitEffect('muzzle', b.x, b.y, tank.color);
     }
 
-    // 激光：沿与普通子弹完全相同的炮口/弹射/命中规则瞬时求解整条折线光束；
-    // 不受子弹存活时间（bulletLifetime）限制，走完全部弹射次数后撞墙/边界（或命中坦克）才消失
+    // 激光：发射后成为高速飞行光束（速度 CFG.laserSpeed = 4 × 子弹速度），
+    // 与普通子弹共用炮口/反弹/命中规则：最多反弹 bulletBounces 次，弹射耗尽后撞墙/边界即消失，
+    // 命中任意存活坦克（含发射者自身）扣 1 HP 并停止；不受 bulletLifetime 存活上限约束。
     fireLaser(tank) {
-      const sub = 1 / (CFG.tickRate * 2);
-      // 安全步数上限：每段最长不超过场地对角线，共 bulletBounces+1 段（外加 2 段裕量防死循环）
-      const maxSteps = Math.ceil((CFG.bulletBounces + 2) * Math.hypot(CFG.arenaWidth, CFG.arenaHeight) / (CFG.bulletSpeed * sub)) + 64;
-      const b = {
+      const a = tank.angle;
+      const x = tank.x + Math.cos(a) * (CFG.tankRadius + 8);
+      const y = tank.y + Math.sin(a) * (CFG.tankRadius + 8);
+      const l = {
         id: this.nextBulletId++,
         ownerId: tank.id,
-        x: tank.x + Math.cos(tank.angle) * (CFG.tankRadius + 8),
-        y: tank.y + Math.sin(tank.angle) * (CFG.tankRadius + 8),
-        vx: Math.cos(tank.angle) * CFG.bulletSpeed,
-        vy: Math.sin(tank.angle) * CFG.bulletSpeed,
+        color: tank.color,
+        x, y,
+        vx: Math.cos(a) * CFG.laserSpeed,
+        vy: Math.sin(a) * CFG.laserSpeed,
         bouncesLeft: CFG.bulletBounces,
         bounceImmune: 0,
-        color: tank.color
+        verts: [{ x, y }],   // 已走过的折线顶点（起点 + 各次反弹点；结束后含终点）
+        alive: true,         // true=飞行中；false=已结束，fade 计时后移除
+        fade: 0
       };
-      const points = [{ x: b.x, y: b.y }];
-      for (let i = 0; i < maxSteps; i++) {
-        b.bounceImmune = Math.max(0, b.bounceImmune - sub);
-        const prev = { x: b.x, y: b.y };
-        const vx0 = b.vx, vy0 = b.vy;
-        b.x += b.vx * sub;
-        b.y += b.vy * sub;
-        const deadBoundary = this.resolveBulletBoundary(b);
-        const deadWall = deadBoundary ? false : this.resolveBulletBarriers(b, prev);
-        if (deadBoundary || deadWall) { points.push({ x: b.x, y: b.y }); break; }
-        if (b.vx !== vx0 || b.vy !== vy0) points.push({ x: b.x, y: b.y });
-        if (this.resolveBulletTanks(b)) { points.push({ x: b.x, y: b.y }); break; }
-      }
-      const last = points[points.length - 1];
-      if (last.x !== b.x || last.y !== b.y) points.push({ x: b.x, y: b.y });
-      this.lasers.push({ points, color: tank.color, age: 0, life: CFG.pickup.laserFxLife || 0.5 });
+      this.lasers.push(l);
       tank.laserCharges -= 1;
       tank.fireTimer = CFG.fireCooldown;
       tank.shots += 1;
-      this.emitEffect('muzzle', points[0].x, points[0].y, tank.color);
-      this.onEvent('laser', { tank, points });
+      this.emitEffect('muzzle', x, y, tank.color);
+      this.onEvent('laser', { tank, laser: l });
+    }
+
+    // 推进所有在飞激光光束（每个子步位移 ≤ 4 px，避免高速穿模）
+    advanceLasers(dt) {
+      const LS = CFG.laserSpeed;
+      const n = Math.max(2, Math.ceil(LS * dt / 4));
+      const sub = dt / n;
+      for (let i = 0; i < this.lasers.length; i++) {
+        const l = this.lasers[i];
+        if (!l.alive) continue;
+        for (let s = 0; s < n && l.alive; s++) {
+          l.bounceImmune = Math.max(0, l.bounceImmune - sub);
+          const prev = { x: l.x, y: l.y };
+          const vx0 = l.vx, vy0 = l.vy;
+          l.x += l.vx * sub;
+          l.y += l.vy * sub;
+          const deadBoundary = this.resolveBulletBoundary(l);
+          const deadWall = deadBoundary ? false : this.resolveBulletBarriers(l, prev);
+          if (deadBoundary || deadWall) {
+            l.verts.push({ x: l.x, y: l.y });
+            l.alive = false; l.fade = 0;
+            break;
+          }
+          if (l.vx !== vx0 || l.vy !== vy0) l.verts.push({ x: l.x, y: l.y });
+          if (this.resolveBulletTanks(l, 'laser')) {
+            l.verts.push({ x: l.x, y: l.y });
+            l.alive = false; l.fade = 0;
+            break;
+          }
+        }
+      }
     }
 
     // 在当前安全区内的可通行、未占用格心随机刷新激光拾取物
@@ -425,6 +449,9 @@
         if (dead) this.bullets.splice(i, 1);
       }
 
+      // 2b. 激光光束推进（高速飞行 + 反弹）
+      this.advanceLasers(dt);
+
       // 3. 安全区持续扣血
       const z = this.safeZone;
       for (const tank of this.tanks) {
@@ -521,14 +548,14 @@
       return false;
     }
 
-    resolveBulletTanks(b) {
+    resolveBulletTanks(b, source = 'bullet') {
       const r = CFG.bulletRadius + CFG.tankRadius;
       for (const tank of this.tanks) {
         if (!tank.alive) continue; // 包含发射者自身：反弹后命中自己同样扣血
         const dx = tank.x - b.x, dy = tank.y - b.y;
         if (dx * dx + dy * dy <= r * r) {
           const attacker = this.tanks.find(t => t.id === b.ownerId) || null;
-          this.damage(tank, 1, attacker, 'bullet');
+          this.damage(tank, 1, attacker, source);
           return true;
         }
       }
@@ -540,9 +567,12 @@
         this.effects[i].age += dt;
         if (this.effects[i].age >= this.effects[i].life) this.effects.splice(i, 1);
       }
+      const laserFxLife = CFG.pickup.laserFxLife || 0.5;
       for (let i = this.lasers.length - 1; i >= 0; i--) {
-        this.lasers[i].age += dt;
-        if (this.lasers[i].age >= this.lasers[i].life) this.lasers.splice(i, 1);
+        const l = this.lasers[i];
+        if (l.alive) continue;
+        l.fade += dt;
+        if (l.fade >= laserFxLife) this.lasers.splice(i, 1);
       }
       for (const p of this.pickups) p.age += dt;
     }

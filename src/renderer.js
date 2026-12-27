@@ -183,9 +183,13 @@
     }
 
     drawLasers(ctx, lasers) {
+      const fxLife = (CFG.pickup && CFG.pickup.laserFxLife) || 0.5;
       for (const l of lasers) {
-        if (l.points.length < 2) continue;
-        const a = Math.max(0, 1 - l.age / l.life);
+        const pts = l.verts;
+        if (!pts || pts.length === 0) continue;
+        // 飞行中亮度恒定（头部高亮）；结束后按 laserFxLife 线性淡出
+        const a = l.alive ? 1 : Math.max(0, 1 - l.fade / fxLife);
+        if (a <= 0) continue;
         ctx.save();
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
@@ -194,8 +198,9 @@
           ctx.lineWidth = width;
           ctx.globalAlpha = alpha * a;
           ctx.beginPath();
-          ctx.moveTo(l.points[0].x, l.points[0].y);
-          for (let i = 1; i < l.points.length; i++) ctx.lineTo(l.points[i].x, l.points[i].y);
+          ctx.moveTo(pts[0].x, pts[0].y);
+          for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+          if (l.alive) ctx.lineTo(l.x, l.y);
           ctx.stroke();
         };
         ctx.shadowColor = '#7ef2ff';
@@ -203,6 +208,21 @@
         stroke(14, '#7ef2ff', 0.22);
         stroke(6, l.color, 0.75);
         stroke(2, '#ffffff', 0.95);
+        if (l.alive) {
+          // 光束头部高亮光点
+          ctx.shadowColor = '#ffffff';
+          ctx.shadowBlur = 22;
+          ctx.globalAlpha = 0.95;
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(l.x, l.y, 5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.globalAlpha = 0.55;
+          ctx.fillStyle = l.color;
+          ctx.beginPath();
+          ctx.arc(l.x, l.y, 10, 0, Math.PI * 2);
+          ctx.fill();
+        }
         ctx.restore();
       }
     }
