@@ -22,13 +22,14 @@
     </div>
     <div class="canvas-wrap">
       <canvas id="canvas"></canvas>
+      <div class="countdown" id="countdown" hidden><span id="countdownNum">3</span></div>
       <div class="start-overlay" id="startOverlay">
         <div class="start-card">
           <div class="start-kicker">AI 坦克大战 · 碎石广场</div>
           <h2>准备就绪</h2>
           <p class="start-matchup" id="startMatchup"></p>
           <button class="start-btn" id="startBtn" type="button">开始游戏</button>
-          <p class="start-tip">WASD / 方向键移动 · 空格 或 鼠标左键 开火 · R 重开 · P 暂停<br>每次开始或重开随机种子与出生点；加 <code>?seed=数字</code> 可复现</p>
+          <p class="start-tip">WASD / 方向键移动 · 空格 或 鼠标左键 开火 · R 重开 · P 暂停<br>每次开局（首次开始 / R 重开 / 切换对手）前有 3-2-1 倒数<br>每次开始或重开随机种子与出生点；加 <code>?seed=数字</code> 可复现</p>
         </div>
       </div>
       <div class="result-overlay" id="resultOverlay" hidden>
@@ -49,7 +50,7 @@
           <p><b>弹药</b>：上限 5 发，发射消耗 1 发，每 1.2 秒自动装填 1 发至上限。</p>
           <p><b>弹射</b>：子弹撞墙体、场地边界均镜面反弹，最多 3 次；命中坦克即消失。</p>
           <p><b>缩圈</b>：开局全图可活动；4 阶段吃鸡式缩圈，每阶段等待 12 秒后用 10 秒缩至下一安全区并保持，区外每 1.5 秒扣 1 HP。</p>
-          <p><b>激光武器</b>：开局第 15 秒在当前安全区内的可通行空格刷新首个拾取物，之后每 30 秒刷新 1 个（场上最多 1 个）；坦克驶入即拾取并获得 1 次激光充能。下一次射击改为发射一束高速飞行的激光光束（1680 px/s，为子弹速度 4 倍，有飞行时间），沿普通子弹的路径、弹射与命中规则判定（不受子弹 3.0 秒存活时限约束，走完全部弹射后撞墙消失），伤害 1 HP；触发后立即消耗并恢复普通射击。激光射击遵守 0.4 秒冷却，不消耗普通弹药。</p>
+          <p><b>激光武器</b>：开局第 15 秒在当前安全区内的可通行空格刷新首个拾取物，之后每 20 秒刷新 1 个（场上最多 1 个）；坦克驶入即拾取并获得 1 次激光充能。下一次射击改为发射一束高速飞行的激光光束（1680 px/s，为子弹速度 4 倍，有飞行时间），沿普通子弹的路径、弹射与命中规则判定（不受子弹 3.0 秒存活时限约束，走完全部弹射后撞墙消失），伤害 1 HP；触发后立即消耗并恢复普通射击。激光射击遵守 0.4 秒冷却，不消耗普通弹药。</p>
           <p><b>Hy4.1 flash（默认对手）</b>：360° 自由移动与瞄准；开火前用与引擎同构的弹道仿真校验，只发射「无反弹直线命中对手且绝不伤及自身」的弹道，并主动规避子弹（含自己的弹）、墙体与安全区边界。</p>
         </div>
       </details>
@@ -119,6 +120,9 @@
     hud.buildPanels();
     hud.update();
     updateMatchup();
+    // 中途切换对手触发新对局：重新 3-2-1 倒数后再开始
+    paused = false;
+    if (started) beginCountdown(3);
   }
   leftSelect.addEventListener('change', applyRoster);
   rightSelect.addEventListener('change', applyRoster);
@@ -128,6 +132,33 @@
   let acc = 0, last = performance.now();
   let started = false;
   let paused = false;
+  // 开局 3-2-1 倒数（秒）：每次对局开始前生效（首次开始、R 重开、中途切换对手）
+  const COUNTDOWN_SEC = 3;
+  let countdown = 0, cdShown = 0;
+  const countdownEl = document.getElementById('countdown');
+  const countdownNum = document.getElementById('countdownNum');
+  function beginCountdown(sec) {
+    countdown = sec || COUNTDOWN_SEC;
+    cdShown = 0;
+    acc = 0;
+    last = performance.now();
+  }
+  function renderCountdown() {
+    if (countdown > 0) {
+      const n = Math.ceil(countdown);
+      if (n !== cdShown) {
+        cdShown = n;
+        countdownEl.hidden = false;
+        countdownNum.textContent = String(n);
+        countdownNum.classList.remove('pop');
+        void countdownNum.offsetWidth; // 重启动画
+        countdownNum.classList.add('pop');
+      }
+    } else if (!countdownEl.hidden) {
+      countdownEl.hidden = true;
+      cdShown = 0;
+    }
+  }
 
   // 开始界面：加载后先停在开始画面，点击画面中央「开始游戏」后才运行对局
   const startOverlay = document.getElementById('startOverlay');
@@ -140,10 +171,9 @@
   function startGame() {
     started = true;
     paused = false;
-    acc = 0;
-    last = performance.now();
     startOverlay.hidden = true;
     if (startBtn && startBtn.blur) startBtn.blur();
+    beginCountdown(COUNTDOWN_SEC);
   }
   startBtn.addEventListener('click', startGame);
   updateMatchup();
@@ -153,19 +183,26 @@
     const dt = Math.min(FIXED * MAX_STEPS_PER_FRAME, (now - last) / 1000);
     last = now;
     if (started && !paused) {
-      acc += dt;
-      let steps = 0;
-      while (acc >= FIXED && steps < MAX_STEPS_PER_FRAME) {
-        engine.step(FIXED);
-        acc -= FIXED;
-        steps++;
+      if (countdown > 0) {
+        // 倒数期间引擎不推进，画面保持开局站位
+        countdown = Math.max(0, countdown - dt);
+        acc = 0;
+      } else {
+        acc += dt;
+        let steps = 0;
+        while (acc >= FIXED && steps < MAX_STEPS_PER_FRAME) {
+          engine.step(FIXED);
+          acc -= FIXED;
+          steps++;
+        }
+        if (steps === MAX_STEPS_PER_FRAME && acc >= FIXED) acc = 0;
       }
-      if (steps === MAX_STEPS_PER_FRAME && acc >= FIXED) acc = 0;
     } else {
       acc = 0;
     }
     renderer.render(engine);
     hud.update();
+    renderCountdown();
     requestAnimationFrame(loop);
   }
   requestAnimationFrame(loop);
@@ -178,9 +215,9 @@
       hud.buildPanels();
       hud.update();
       paused = false;
-      if (started) { acc = 0; last = performance.now(); }
+      if (started) beginCountdown(COUNTDOWN_SEC);
     }
-    if (e.code === 'KeyP' && started) paused = !paused;
+    if (e.code === 'KeyP' && started && countdown <= 0) paused = !paused;
   });
 
   // 对外控制接口：供外部 Agent / 控制台动态接入参赛

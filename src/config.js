@@ -100,7 +100,7 @@
     zoneDamageInterval: 1.5,
     // 激光武器拾取物（激光射程/弹射/命中/伤害均直接复用普通子弹参数）
     pickup: {
-      interval: 30,          // 刷新间隔(s)
+      interval: 20,          // 刷新间隔(s)
       firstDelay: 15,        // 首刷时间(s)，之后每隔 interval 刷一个
       maxActive: 1,          // 场上同时存在上限
       radius: 15,            // 拾取判定半径(距格心)
