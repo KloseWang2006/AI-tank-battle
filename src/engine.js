@@ -236,10 +236,12 @@
       this.emitEffect('muzzle', b.x, b.y, tank.color);
     }
 
-    // 激光：沿与普通子弹完全相同的射程/弹射/命中规则瞬时求解整条折线光束
+    // 激光：沿与普通子弹完全相同的炮口/弹射/命中规则瞬时求解整条折线光束；
+    // 不受子弹存活时间（bulletLifetime）限制，走完全部弹射次数后撞墙/边界（或命中坦克）才消失
     fireLaser(tank) {
       const sub = 1 / (CFG.tickRate * 2);
-      const maxSteps = Math.ceil(CFG.bulletLifetime / sub);
+      // 安全步数上限：每段最长不超过场地对角线，共 bulletBounces+1 段（外加 2 段裕量防死循环）
+      const maxSteps = Math.ceil((CFG.bulletBounces + 2) * Math.hypot(CFG.arenaWidth, CFG.arenaHeight) / (CFG.bulletSpeed * sub)) + 64;
       const b = {
         id: this.nextBulletId++,
         ownerId: tank.id,
@@ -249,12 +251,10 @@
         vy: Math.sin(tank.angle) * CFG.bulletSpeed,
         bouncesLeft: CFG.bulletBounces,
         bounceImmune: 0,
-        life: 0,
         color: tank.color
       };
       const points = [{ x: b.x, y: b.y }];
       for (let i = 0; i < maxSteps; i++) {
-        b.life += sub;
         b.bounceImmune = Math.max(0, b.bounceImmune - sub);
         const prev = { x: b.x, y: b.y };
         const vx0 = b.vx, vy0 = b.vy;
@@ -268,7 +268,7 @@
       }
       const last = points[points.length - 1];
       if (last.x !== b.x || last.y !== b.y) points.push({ x: b.x, y: b.y });
-      this.lasers.push({ points, color: tank.color, age: 0, life: 0.35 });
+      this.lasers.push({ points, color: tank.color, age: 0, life: CFG.pickup.laserFxLife || 0.5 });
       tank.laserCharges -= 1;
       tank.fireTimer = CFG.fireCooldown;
       tank.shots += 1;

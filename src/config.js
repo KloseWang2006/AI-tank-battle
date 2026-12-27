@@ -83,7 +83,7 @@
     bulletSpeed: 420,
     bulletRadius: 4,
     bulletBounces: 3,
-    bulletLifetime: 4.0,
+    bulletLifetime: 3.0,
     bounceImmune: 0.05,
     tankSpeed: 135,
     tankRadius: 15,
@@ -104,7 +104,8 @@
       maxActive: 1,          // 场上同时存在上限
       radius: 15,            // 拾取判定半径(距格心)
       chargesPerPickup: 1,   // 每次拾取获得的激光次数
-      maxLaserCharges: 1     // 单辆坦克最多持有激光次数
+      maxLaserCharges: 1,    // 单辆坦克最多持有激光次数
+      laserFxLife: 0.5       // 激光光束特效存留时间(s)，仅视觉、不影响判定
     },
     defaultRoster: ['human', 'ai'],
     defaultSeed: 20261224

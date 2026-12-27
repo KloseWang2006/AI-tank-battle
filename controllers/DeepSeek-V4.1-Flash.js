@@ -23,7 +23,7 @@
   const ARENA_H = CFG.arenaHeight || 640;
   const TICK_DT = 1 / (CFG.tickRate || 60);
   const SUB_DT = TICK_DT / 2;
-  const BULLET_LIFETIME = CFG.bulletLifetime || 4.0;
+  const BULLET_LIFETIME = CFG.bulletLifetime || 3.0;
   const IMMUNE_TIME = CFG.bounceImmune || 0.05;
   const FIRE_COOLDOWN = CFG.fireCooldown || 0.4;
   const CZ_BORDER = (CFG.centerZone && CFG.centerZone.borderThick) || 6;
@@ -623,6 +623,9 @@
           cz, active, bs: BS, bouncesInit: BOUNCES, lifetime: BULLET_LIFETIME,
           immuneTime: IMMUNE_TIME, tanks: state.tanks, meId: me.id, me
         };
+        // 激光无存活时间上限：走完全部弹射后撞墙/边界/命中才消失。
+        // 仿真时间视界按最坏路径 (弹射数+1) 段 × 场地对角线 / 弹速 估算（仿真遇墙/命中会提前结束）。
+        const LASER_MAX_T = ((BOUNCES + 1) * Math.hypot(sim.W, sim.H)) / BS + 0.2;
 
         // 进度记录（用于僵持判定）：仅以可观测的 HP 变化为进展
         let hpSig = 0;
@@ -678,7 +681,7 @@
           if ((enemies[i].laserCharges || 0) > 0) laserEnemies.push(enemies[i]);
         }
 
-        // 子弹分析（所有子弹按最多 4.0 s 寿命仿真；保留前 0.8 s 轨迹用于机动评估）
+        // 子弹分析（所有子弹按最多 bulletLifetime=3.0 s 寿命仿真；保留前 0.8 s 轨迹用于机动评估）
         const bulletData = [];
         for (let i = 0; i < state.bullets.length; i++) {
           const b = state.bullets[i];
@@ -988,7 +991,7 @@
           }
           // 敌方持有激光充能：瞬时命中不可靠反应规避，权重上避免停留/走入其直射线，鼓励进掩体
           if (laserEnemies.length && !desperateReturn) {
-            const lr2 = BS * BULLET_LIFETIME;
+            const lr2 = BS * LASER_MAX_T;
             for (let ei = 0; ei < laserEnemies.length; ei++) {
               const le = laserEnemies[ei];
               const dEnd2 = (endX - le.x) * (endX - le.x) + (endY - le.y) * (endY - le.y);
@@ -1165,7 +1168,7 @@
           if (gate) {
             const simShot = {
               W: sim.W, H: sim.H, wallIdx: wi, centerRects, cz, active, bs: BS,
-              bouncesInit: BOUNCES, lifetime: BULLET_LIFETIME, immuneTime: IMMUNE_TIME,
+              bouncesInit: BOUNCES, lifetime: laserShot ? Infinity : BULLET_LIFETIME, immuneTime: IMMUNE_TIME,
               meId: me.id, me: shotMe,
               tanks: state.tanks.map(t => t.id === me.id
                 ? { id: t.id, x: shotMe.x, y: shotMe.y, alive: true }
@@ -1260,8 +1263,8 @@
             const safeBySelf = (a) => {
               const sx = shotMe.x + Math.cos(a) * MUZZLE, sy = shotMe.y + Math.sin(a) * MUZZLE;
               let unsafe = false;
-              // 激光瞬时求解整条折线（最长 4.0 s），只需与开火瞬间的自车位置比对；普通子弹按 1.2 s 轨迹比对
-              const selfTraceT = laserShot ? BULLET_LIFETIME : 1.2;
+              // 激光瞬时求解整条折线（无存活时间上限，走完全部弹射后撞墙/边界消失），只需与开火瞬间的自车位置比对；普通子弹按 1.2 s 轨迹比对
+              const selfTraceT = laserShot ? LASER_MAX_T : 1.2;
               runBullet(simShot, sx, sy, Math.cos(a) * BS, Math.sin(a) * BS, BOUNCES, 0, selfTraceT, false, (x, y, t) => {
                 let px, py;
                 if (laserShot) { px = shotMe.x; py = shotMe.y; }
@@ -1292,7 +1295,7 @@
               const nSteps = Math.ceil(0.45 / stepA);
               for (let j = -nSteps; j <= nSteps; j++) {
                 const a = bearing + j * stepA;
-                const hit = traceShotAngle(simShot, a, laserShot ? BULLET_LIFETIME : 2.5);
+                const hit = traceShotAngle(simShot, a, laserShot ? LASER_MAX_T : 2.5);
                 if (!hit) continue;
                 const tkHit = state.tanks.find(t => t.id === hit.hitId);
                 const c = consider({ angle: a, hit, absOffset: Math.abs(j * stepA), tank: tkHit });
@@ -1305,7 +1308,7 @@
             if (!accepted && (laserShot || dNear <= 560) && (tick - lastBankTick >= 6) && !(active && shotInsideCZ)) {
               lastBankTick = tick;
               const bank = [];
-              const bankMaxT = laserShot ? 3.2 : (hasKillTarget ? 2.4 : 1.9);
+              const bankMaxT = laserShot ? LASER_MAX_T : (hasKillTarget ? 2.4 : 1.9);
               const seenAng = new Set();
               const testAngles = (a0, baseOff) => {
                 const offs = [0, -0.024, 0.024, -0.055, 0.055];
@@ -1379,7 +1382,7 @@
                   const key = Math.round(a * 400);
                   if (seenAng.has(key)) continue;
                   seenAng.add(key);
-                  const hit = traceShotAngle(simShot, a, laserShot ? 3.0 : (hasKillTarget ? 2.0 : 1.7));
+                  const hit = traceShotAngle(simShot, a, laserShot ? LASER_MAX_T : (hasKillTarget ? 2.0 : 1.7));
                   if (!hit || hit.hitId === me.id) continue;
                   const tkHit = state.tanks.find(t => t.id === hit.hitId);
                   const c = consider({
