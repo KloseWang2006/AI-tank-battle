@@ -819,26 +819,48 @@
           }
         }
 
-        // 激光拾取物：激光是瞬时命中、不耗普通弹药的免费 1 点伤害，抢到还能阻止敌方获得；
-        // 除保命/回圈硬约束外积极拾取：不要求顺路、允许缺弹退避态与残血近距安全窗口
+        // 激光拾取物：高速飞行光束、不耗普通弹药的免费 1 点伤害，抢到还能阻止敌方获得；
+        // 除保命/回圈硬约束外积极拾取；v3.6：拾取物被毒区覆盖后不再消失，允许在圈内出发“浅尝毒区”快取（暴露时间有界）
         let pickupGoal = null;
+        let pickupPoison = false;
         const preFocus = zoneFocus !== null && zoneFocus.kind === 'pre';
         // 不再因 !urgent 放弃拾取：urgent 时方向选择本身已被限制在 minD≥25 的安全候选内，导航仍可引导安全地靠近
         // 预占位（pre）状态下若抢完仍来得及进下一圈，也允许顺路抢激光
+        // 已踏出安全区（回圈途中）时仍可续取近处毒区拾取物：非紧急回圈、hp≥2、非 S 态
+        const poisonMid = zoneFocus !== null && zoneFocus.kind === 'return' && !desperateReturn && me.hp >= 2 && mode !== 'S';
         if (!laserNow && (me.laserCharges || 0) < MAX_LASER && state.pickups && state.pickups.length &&
-            (!zoneFocus || preFocus) && dz0 >= 0) {
+            (!zoneFocus || preFocus || poisonMid) && (dz0 >= 0 || poisonMid)) {
           const trappedS = nearest !== null && dNear <= 260 && escapeCount(wi, me.x, me.y, z, TS) <= 1;
           let bestP = null, bestD = Infinity;
           for (let pi = 0; pi < state.pickups.length; pi++) {
             const p = state.pickups[pi];
             const dp = Math.hypot(p.x - me.x, p.y - me.y);
             if (dp <= PICKUP_REACH + 1 || dp > 760) continue;
-            // 到达时（含 0.25 s 裕量）拾取物仍在安全区内缩 15 px 以内，避免白跑或冲收缩边
+            // 到达时（含 0.25 s 裕量）拾取物仍在安全区内缩 15 px 以内：按常规圈内拾取
             const tReach = dp / TS + 0.12;
             const zAt = zoneRectAt(now + tReach + 0.25);
-            if (p.x < zAt.x + PICKUP_RADIUS || p.x > zAt.x + zAt.w - PICKUP_RADIUS ||
-                p.y < zAt.y + PICKUP_RADIUS || p.y > zAt.y + zAt.h - PICKUP_RADIUS) continue;
-            if (preFocus) {
+            const insideAtArrival = !(p.x < zAt.x + PICKUP_RADIUS || p.x > zAt.x + zAt.w - PICKUP_RADIUS ||
+                p.y < zAt.y + PICKUP_RADIUS || p.y > zAt.y + zAt.h - PICKUP_RADIUS);
+            let poisonPick = false;
+            if (!insideAtArrival) {
+              // 毒区覆盖/到达时已在毒区的拾取物：只在「当前在圈内出发、非 pre 预占位、hp≥2、非 S 态、最近敌不近、
+              // 往返毒区暴露时间 ≤ 约 1.1 s（最多挨 1 次毒伤，from 1.5 s 扣血间隔）」时做浅尝快取；否则放弃
+              if (preFocus || me.hp < 2 || mode === 'S' || trappedS) continue;
+              const dOutNow = -zoneMargin(p.x, p.y, currentZ);
+              const dOutAt = -zoneMargin(p.x, p.y, zAt);
+              const dOut = Math.max(dOutNow, dOutAt);
+              if (dOut <= 0) continue;
+              if (dz0 >= 0) {
+                // 圈内出发：往返暴露 ≤ 约 1.1 s（2×dOut/TS + 0.3 ≤ 1.25），最多挨 1 次毒伤
+                if (2 * dOut / TS + 0.3 > 1.25) continue;
+              } else {
+                // 已在毒区（poisonMid）：剩余暴露（到拾取物 + 回圈边）≤ 1.0 s，最多再挨 1 次毒伤
+                if (dp / TS + dOut / TS + 0.2 > 1.0) continue;
+              }
+              if (dNear <= 260) continue;
+              if (nearest && Math.hypot(p.x - nearest.x, p.y - nearest.y) < 300) continue;
+              poisonPick = true;
+            } else if (preFocus) {
               const ns = state.nextShrinkIn;
               const tBack = distToRect(p.x, p.y, zoneFocus.rect) / TS;
               if (typeof ns !== 'number' || tReach + 0.1 + tBack > ns - 0.35) continue;
@@ -856,9 +878,9 @@
                 if (nearest && Math.hypot(p.x - nearest.x, p.y - nearest.y) < 240) continue;
               } // 其余 S 态（hp≥2 且未被钉死角）也允许抢激光
             }
-            if (dp < bestD) { bestD = dp; bestP = p; }
+            if (dp < bestD) { bestD = dp; bestP = p; pickupPoison = poisonPick; }
           }
-          if (bestP) { pickupGoal = bestP; if (preFocus) zoneFocus = null; }
+          if (bestP) { pickupGoal = bestP; if (zoneFocus) zoneFocus = null; }
         }
 
         // 机动目标（导航 + 权重）
@@ -896,7 +918,7 @@
         } else if (pickupGoal) {
           const wp = findWaypoint(wi, me, pickupGoal.x, pickupGoal.y,
             { zoneRect: currentZ, zonePenalty: 25, avoidCZ: active, allowCZ: false, cz });
-          nav = { x: wp.x, y: wp.y, weight: 140, kind: 'pickup' };
+          nav = { x: wp.x, y: wp.y, weight: 140, kind: 'pickup', poison: pickupPoison };
         } else if (mode === 'S' && nearest) {
           const refuge = chooseRefuge(
             { wallIdx: wi, cz, active }, me, currentZ, nearest, active);
@@ -914,6 +936,7 @@
         }
 
         // 候选移动方向评分（32 方向 + 条件允许的停止）
+        const poisonNav = !!(nav && nav.kind === 'pickup' && nav.poison);
         const ANGLES = 32, STEP_A = TAU / ANGLES;
         const looks = [0.15, 0.30, 0.45, 0.60];
         const candScores = new Float64Array(ANGLES);
@@ -969,17 +992,20 @@
             if (dzEnd < 0) s -= (desperateReturn ? 10 : 40);
             if (desperateReturn) s += 70 * clamp((dzEnd - dz0) / 24, -1, 1);
           } else {
-            if (dzEnd < 0) s -= 170;
+            // 毒区快取途中：仅对离开安全区小幅减分（导航权重主导），其余场景维持重罚不出圈
+            if (dzEnd < 0) s -= poisonNav ? 22 : 170;
             else s += 25 * clamp((dzEnd - 22) / 40, -1, 1);
             // 安全区中央及周围有利地形占位（靠近 home 锚点，形成地形控制）；拾取途中降低锚点牵引
             const dHomeEnd = Math.hypot(endX - home.x, endY - home.y);
             const homeW = (nav && nav.kind === 'pickup') ? 0.4 : 1;
             s += 36 * homeW * clamp((dHomeNow - dHomeEnd) / (TS * 0.6), -1, 1);
             if (dHomeEnd > 150) s -= Math.min(30, (dHomeEnd - 150) * 0.12) * homeW;
-            // 未来安全区余量：终点落在 10 s 后圈外重罚，贴近未来圈边也扣分
-            const fmEnd = zoneMargin(endX, endY, futureZ);
-            if (fmEnd < 0) s -= 55;
-            else if (fmEnd < 22) s -= (22 - fmEnd) * 2.5;
+            // 未来安全区余量：终点落在 10 s 后圈外重罚，贴近未来圈边也扣分（毒区快取途中不因贴近/越过未来圈边再加罚）
+            if (!poisonNav) {
+              const fmEnd = zoneMargin(endX, endY, futureZ);
+              if (fmEnd < 0) s -= 55;
+              else if (fmEnd < 22) s -= (22 - fmEnd) * 2.5;
+            }
           }
           if (nav) {
             const na = Math.atan2(nav.y - me.y, nav.x - me.x);

@@ -300,7 +300,7 @@
       }
     }
 
-    // 在当前安全区内的可通行、未占用格心随机刷新激光拾取物
+    // 在当前安全区内的可通行、未占用格心随机刷新激光拾取物（刷新后即使被毒区覆盖也不会消失）
     spawnPickup() {
       const z = this.safeZone;
       const pr = CFG.pickup.radius;
@@ -352,14 +352,8 @@
       this.zoneState = this.computeZoneState(this.time);
       this.safeZone = this.zoneState.rect;
 
-      // 激光拾取物：清理越界、按间隔刷新
+      // 激光拾取物：按间隔刷新（新拾取物仍只刷在当前安全区内；已被毒区覆盖的拾取物不会消失，坦克可进毒区拾取）
       const pc = CFG.pickup;
-      const z0 = this.safeZone;
-      for (let i = this.pickups.length - 1; i >= 0; i--) {
-        const p = this.pickups[i];
-        if (p.x < z0.x + pc.radius || p.x > z0.x + z0.w - pc.radius ||
-            p.y < z0.y + pc.radius || p.y > z0.y + z0.h - pc.radius) this.pickups.splice(i, 1);
-      }
       this.pickupTimer += dt;
       if (this.pickupTimer + 1e-9 >= pc.interval) {
         if (this.pickups.length < pc.maxActive) {
