@@ -108,7 +108,9 @@
       maxLaserCharges: 1,    // 单辆坦克最多持有激光次数
       laserFxLife: 0.5       // 激光光束特效存留时间(s)，仅视觉、不影响判定
     },
-    defaultRoster: ['human', 'ai'],
+    // 默认阵容：本地同屏双人（左侧 玩家1：WASD + 空格；右侧 玩家2：方向键 + Enter）
+    // 仍可在左右下拉框把任一侧切换为 AI，或使用 ?agents=human,ai 等 URL 参数
+    defaultRoster: ['human', 'human-p2'],
     defaultSeed: 20261224
   };
   TA.gridToRect = gridToRect;

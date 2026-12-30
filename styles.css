@@ -85,8 +85,14 @@ canvas { display: block; width: 100%; height: 100%; object-fit: contain; }
   border-radius: 10px;
   padding: 12px 11px;
 }
-.tank-head { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 16px; margin-bottom: 10px; }
+.tank-head { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 16px; margin-bottom: 8px; }
 .tank-dot { width: 10px; height: 10px; border-radius: 3px; box-shadow: 0 0 10px currentColor; }
+.tank-hint {
+  display: inline-block; margin: 0 0 4px; padding: 3px 7px; border-radius: 5px;
+  font-size: 10px; line-height: 1.5; letter-spacing: .02em;
+  color: #bfe9ff; background: rgba(91, 214, 255, .1); border: 1px solid rgba(91, 214, 255, .28);
+}
+.tank-hint[hidden] { display: none; }
 .metric-label { display: flex; justify-content: space-between; font-size: 12px; color: #8ea0b8; margin: 8px 0 5px; }
 .pips { display: flex; gap: 4px; }
 .pips i {
@@ -195,3 +201,13 @@ canvas { display: block; width: 100%; height: 100%; object-fit: contain; }
 }
 .res-row b { color: #e6eef9; white-space: nowrap; }
 .res-tip { margin-top: 14px; font-size: 12px; color: #d5e96b; }
+.result-actions { margin-top: 16px; display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; align-items: center; }
+.result-btn { min-width: 150px; padding: 10px 26px; font-size: 15px; letter-spacing: .1em; }
+.ghost-btn {
+  padding: 10px 18px; font-size: 13px; font-weight: 600; cursor: pointer;
+  color: #b9cbe2; background: transparent; border: 1px solid #3a4f70; border-radius: 999px;
+  transition: border-color .12s ease, color .12s ease, background .12s ease;
+}
+.ghost-btn:hover { color: #eaf6ff; border-color: #5bd6ff; background: rgba(91, 214, 255, .08); }
+.ghost-btn:focus-visible { outline: 2px solid #e6ff7a; outline-offset: 3px; }
+.start-tip b { color: #a9d8f5; font-weight: 600; }

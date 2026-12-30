@@ -54,6 +54,30 @@
   // 8 方向量化：吸附到最近的 45° 倍数
   const quantizeAngle = a => Math.round(a / (Math.PI / 4)) * (Math.PI / 4);
 
+  // 初始朝向：面向场地中心（左侧朝右、右侧朝左）。
+  // 若正前方 220px 内有墙体（出生点贴近墙面时，首发子弹不足 1 秒就会反弹回来命中原地不动的自己，几乎无法反应），
+  // 则改为面向场地中心的竖直方向（上半场朝下 / 下半场朝上）。实测全部出生点改向后正前方净空均 ≥ 269px，
+  // 站桩首发也要 1.2s 以上才会被自己的反弹子弹命中，双方开局第一枪不再“贴脸自伤”。
+  // 仅影响出生瞬间的炮口朝向，之后照常由移动 / 瞄准决定。
+  const SPAWN_FACING_SAFE_DIST = 220;
+  function wallAheadWithin(x, y, angle, dist) {
+    const cx = Math.cos(angle), cy = Math.sin(angle);
+    for (let s = 0; s <= dist; s += 4) {
+      const px = x + cx * s, py = y + cy * s;
+      for (const rect of WALL_RECTS) {
+        if (circleRectHit(px, py, CFG.bulletRadius + 2, rect)) return true;
+      }
+    }
+    return false;
+  }
+  function initialFacing(p) {
+    let facing = p.x > CFG.arenaWidth / 2 ? Math.PI : 0;
+    if (wallAheadWithin(p.x, p.y, facing, SPAWN_FACING_SAFE_DIST)) {
+      facing = p.y > CFG.arenaHeight / 2 ? -Math.PI / 2 : Math.PI / 2;
+    }
+    return facing;
+  }
+
   class Engine {
     constructor(opts = {}) {
       this.seed = opts.seed ?? CFG.defaultSeed;
@@ -96,7 +120,7 @@
         const def = TA.getController(id);
         if (!def) return;
         const p = spawns ? spawns[idx] : P[idx % P.length];
-        const facing = p.x > CFG.arenaWidth / 2 ? Math.PI : 0; // 初始朝向场地中心
+        const facing = initialFacing(p); // 初始朝向场地中心（贴墙出生时改用竖直朝中心方向，避免开局必然自伤）
         let ctrl;
         try {
           ctrl = def.create({ rng: this.rng, config: CFG, id });
@@ -106,6 +130,7 @@
         }
         this.tanks.push({
           id, name: def.name || id, color: def.color || '#ffffff',
+          hint: def.hint || '',
           movementMode: def.movementMode || 'free',
           x: p.x, y: p.y, angle: facing,
           hp: CFG.maxHp, maxHp: CFG.maxHp,

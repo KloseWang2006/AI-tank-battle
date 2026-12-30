@@ -29,7 +29,7 @@
           <h2>准备就绪</h2>
           <p class="start-matchup" id="startMatchup"></p>
           <button class="start-btn" id="startBtn" type="button">开始游戏</button>
-          <p class="start-tip">WASD / 方向键移动 · 空格 或 鼠标左键 开火 · R 重开 · P 暂停<br>每次开局（首次开始 / R 重开 / 切换对手）前有 3-2-1 倒数<br>每次开始或重开随机种子与出生点；加 <code>?seed=数字</code> 可复现</p>
+          <p class="start-tip"><b>本地双人同屏</b>：左侧 玩家1 用 <code>WASD</code> 移动、<code>空格</code> 射击；右侧 玩家2 用 <code>方向键</code> 移动、<code>Enter</code> 射击，双方可同时操作<br>可把任一侧的下拉框换成 AI 对手 · R 重开 · P 暂停 · 每次开局（首次开始 / R 重开 / 切换选手）前有 3-2-1 倒数<br>每次开始或重开随机种子与出生点；加 <code>?seed=数字</code> 可复现</p>
         </div>
       </div>
       <div class="result-overlay" id="resultOverlay" hidden>
@@ -37,15 +37,19 @@
           <div class="result-kicker">对局结束</div>
           <h2 id="resultTitle"></h2>
           <div id="resultBody"></div>
+          <div class="result-actions">
+            <button class="start-btn result-btn" id="restartBtn" type="button">重新开始</button>
+            <button class="ghost-btn" id="backBtn" type="button">返回开始界面</button>
+          </div>
         </div>
       </div>
     </div>
     <div class="footer">
-      <span>WASD / 方向键 8 方向移动 · 空格 / 鼠标左键 开火 · R 重开 · P 暂停</span>
+      <span id="controlHint">玩家1：WASD 移动 · 空格 射击　|　玩家2：方向键 移动 · Enter 射击　|　R 重开 · P 暂停</span>
       <details class="rules">
         <summary>对战规则与操作说明</summary>
         <div class="rules-body">
-          <p><b>操作</b>：打开页面后点击画面中央的「开始游戏」进入对局；WASD / 方向键控制 8 方向移动并决定炮口朝向（含四个斜向）；空格 或 鼠标左键（按住可连发）射击；R 重开；P 暂停。URL 支持 <code>?agents=human,ai&amp;seed=20261224</code> 指定阵容与种子。</p>
+          <p><b>操作（本地同屏双人）</b>：打开页面后点击画面中央的「开始游戏」进入对局。左侧为<b>玩家1</b>：<code>W</code><code>A</code><code>S</code><code>D</code> 控制 8 方向移动并决定炮口朝向（含四个斜向），<code>空格</code> 射击，鼠标左键（按住可连发）同样归玩家1；右侧为<b>玩家2</b>：<code>方向键</code> 控制 8 方向移动，<code>Enter</code>（回车）射击。双方按键完全独立、可同时按住，方向键 / 空格 / Enter 已阻止页面滚动。按 <code>R</code> 或点击结算面板的「重新开始」重开，<code>P</code> 暂停。左右面板下拉框可把任一侧换成 AI 对手（单人 / AI 对战玩法完全保留）。URL 支持 <code>?agents=human,human&amp;seed=20261224</code>（双人）、<code>?agents=human,ai&amp;seed=20261224</code>（玩家1 对 AI）指定阵容与种子。</p>
           <p><b>胜负</b>：双方初始 3 HP，子弹命中扣 1 HP（<b>反弹后命中发射者自身同样扣血</b>），归零即淘汰，最后存活者胜。</p>
           <p><b>弹药</b>：上限 5 发，发射消耗 1 发，每 1.2 秒自动装填 1 发至上限。</p>
           <p><b>弹射</b>：子弹撞墙体、场地边界均镜面反弹，最多 3 次；命中坦克即消失。</p>
@@ -76,7 +80,13 @@
   'use strict';
   const TA = window.TankArena;
   const params = new URLSearchParams(location.search);
-  const roster = (params.get('agents') || TA.CONFIG.defaultRoster.join(',')).split(',').map(s => s.trim()).filter(Boolean);
+  // 人类选手按左右位置绑定键位：左侧恒为玩家1（WASD + 空格），右侧恒为玩家2（方向键 + Enter）
+  // 这样 玩家 vs 玩家 / 玩家 vs AI / AI vs 玩家 三种组合都能直接玩，且两位玩家永远拥有独立的按键。
+  const HUMAN_IDS = new Set(['human', 'human-p2']);
+  const seatHumanId = seat => (seat === 0 ? 'human' : 'human-p2');
+  const normalizeRoster = list => list.map((id, i) => (HUMAN_IDS.has(id) ? seatHumanId(i) : id));
+  const roster = normalizeRoster((params.get('agents') || TA.CONFIG.defaultRoster.join(','))
+    .split(',').map(s => s.trim()).filter(Boolean));
   const seedParam = params.get('seed');
   const fixedSeed = seedParam !== null && seedParam.trim() !== '' && Number.isFinite(Number(seedParam));
   const urlSeed = fixedSeed ? (Number(seedParam) >>> 0) : TA.CONFIG.defaultSeed;
@@ -96,26 +106,36 @@
   refreshSeedLabel();
 
   // 左右选手选择：切换后重建对局并同步更新界面名称
+  // 每个下拉框只显示与所在侧对应的人类选项（左：玩家1 WASD+空格，右：玩家2 方向键+Enter），其余为 AI 选手
   const leftSelect = document.getElementById('leftSelect');
   const rightSelect = document.getElementById('rightSelect');
   function fillSelectors() {
     const list = TA.listControllers();
-    for (const sel of [leftSelect, rightSelect]) {
+    [leftSelect, rightSelect].forEach((sel, seat) => {
       sel.innerHTML = '';
+      const ownHumanId = seatHumanId(seat);
       for (const def of list) {
+        if (HUMAN_IDS.has(def.id) && def.id !== ownHumanId) continue;
         const opt = document.createElement('option');
         opt.value = def.id;
-        opt.textContent = def.name || def.id;
+        opt.textContent = HUMAN_IDS.has(def.id)
+          ? (seat === 0 ? '玩家1（WASD）' : '玩家2（方向键）')
+          : (def.name || def.id);
         sel.appendChild(opt);
       }
-    }
-    leftSelect.value = engine.tanks[0] ? engine.tanks[0].id : (roster[0] || 'human');
-    rightSelect.value = engine.tanks[1] ? engine.tanks[1].id : (roster[1] || 'ai');
+    });
+    const t0 = engine.tanks[0], t1 = engine.tanks[1];
+    leftSelect.value = t0 ? (HUMAN_IDS.has(t0.id) ? 'human' : t0.id) : 'human';
+    rightSelect.value = t1 ? (HUMAN_IDS.has(t1.id) ? 'human-p2' : t1.id) : 'human-p2';
   }
   const currentRoster = () => [leftSelect.value, rightSelect.value].filter(Boolean);
   function applyRoster() {
+    // 选完立即让下拉框失焦：避免空格/方向键/回车被下拉框吞掉，或被玩家当成操作键时误改阵容
+    leftSelect.blur();
+    rightSelect.blur();
+    if (TA.resetInput) TA.resetInput();
     if (!fixedSeed) seed = rollSeed();
-    engine.reset(currentRoster(), seed);
+    engine.reset(normalizeRoster(currentRoster()), seed);
     refreshSeedLabel();
     hud.buildPanels();
     hud.update();
@@ -164,19 +184,61 @@
   const startOverlay = document.getElementById('startOverlay');
   const startBtn = document.getElementById('startBtn');
   const startMatchup = document.getElementById('startMatchup');
+  const controlHint = document.getElementById('controlHint');
+  function updateControlHint() {
+    if (!controlHint) return;
+    const parts = engine.tanks.map(t => `${t.name}：${t.hint || 'AI 自动作战'}`);
+    controlHint.textContent = `${parts.join('　|　')}　|　R 重开 · P 暂停`;
+  }
   function updateMatchup() {
     const [a, b] = engine.tanks;
     if (startMatchup) startMatchup.textContent = (a && b) ? `${a.name}  VS  ${b.name}` : '';
+    updateControlHint();
   }
   function startGame() {
     started = true;
     paused = false;
+    if (TA.resetInput) TA.resetInput();
     startOverlay.hidden = true;
     if (startBtn && startBtn.blur) startBtn.blur();
     beginCountdown(COUNTDOWN_SEC);
   }
   startBtn.addEventListener('click', startGame);
   updateMatchup();
+
+  // 重开入口（R 键 / 结算面板「重新开始」按钮共用）：
+  // 未固定 seed 时换新种子与出生点；重新倒数 3-2-1 后开打
+  function restartMatch() {
+    if (TA.resetInput) TA.resetInput();
+    if (!fixedSeed) seed = rollSeed();
+    engine.reset(normalizeRoster(currentRoster()), seed);
+    refreshSeedLabel();
+    hud.buildPanels();
+    hud.update();
+    updateMatchup();
+    paused = false;
+    if (started) beginCountdown(COUNTDOWN_SEC);
+  }
+  // 结算面板「返回开始界面」：重建对局并回到开始画面，等待再次点击「开始游戏」
+  function backToStart() {
+    if (TA.resetInput) TA.resetInput();
+    if (!fixedSeed) seed = rollSeed();
+    engine.reset(normalizeRoster(currentRoster()), seed);
+    refreshSeedLabel();
+    hud.buildPanels();
+    hud.update();
+    updateMatchup();
+    started = false;
+    paused = false;
+    countdown = 0;
+    acc = 0;
+    last = performance.now();
+    startOverlay.hidden = false;
+  }
+  const restartBtn = document.getElementById('restartBtn');
+  const backBtn = document.getElementById('backBtn');
+  if (restartBtn) restartBtn.addEventListener('click', () => { restartBtn.blur(); restartMatch(); });
+  if (backBtn) backBtn.addEventListener('click', () => { backBtn.blur(); backToStart(); });
 
   const MAX_STEPS_PER_FRAME = 2;
   function loop(now) {
@@ -208,21 +270,13 @@
   requestAnimationFrame(loop);
 
   window.addEventListener('keydown', e => {
-    if (e.code === 'KeyR') {
-      if (!fixedSeed) seed = rollSeed();
-      engine.reset(currentRoster(), seed);
-      refreshSeedLabel();
-      hud.buildPanels();
-      hud.update();
-      paused = false;
-      if (started) beginCountdown(COUNTDOWN_SEC);
-    }
+    if (e.code === 'KeyR') restartMatch();
     if (e.code === 'KeyP' && started && countdown <= 0) paused = !paused;
   });
 
   // 对外控制接口：供外部 Agent / 控制台动态接入参赛
   TA.start = function (opts = {}) {
-    const nextRoster = opts.roster || currentRoster();
+    const nextRoster = normalizeRoster(opts.roster || currentRoster());
     const hasSeed = opts.seed !== undefined && opts.seed !== null && Number.isFinite(Number(opts.seed));
     seed = hasSeed ? (Number(opts.seed) >>> 0) : (fixedSeed ? urlSeed : rollSeed());
     engine.reset(nextRoster, seed);

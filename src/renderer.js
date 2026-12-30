@@ -424,6 +424,7 @@
         card.dataset.id = t.id;
         card.innerHTML = `
           <div class="tank-head"><span class="tank-dot" style="background:${t.color}"></span><span class="tank-name"></span></div>
+          <div class="tank-hint" hidden></div>
           <div class="metric-label">血量 <span class="hp-text"></span></div>
           <div class="pips hp-pips"></div>
           <div class="metric-label">弹药 <span class="ammo-text"></span></div>
@@ -432,6 +433,11 @@
           <div class="laser-badge" hidden>激光就绪 · 下次射击发射</div>
           <div class="state-badge">作战中</div>`;
         panel.appendChild(card);
+        const hintEl = card.querySelector('.tank-hint');
+        if (t.hint) {
+          hintEl.textContent = t.hint;
+          hintEl.hidden = false;
+        }
         const hpBox = card.querySelector('.hp-pips');
         const amBox = card.querySelector('.ammo-pips');
         const hpPips = [];
@@ -526,7 +532,7 @@
         this.resultTitle.style.color = r.draw ? '#ff8a6a' : (e.winner ? e.winner.color : '#fff');
         this.resultBody.innerHTML = r.stats.map(s =>
           `<div class="res-row"><b>${esc(s.name)}</b><span>命中 ${s.hits} · 击杀 ${s.kills} · 区外扣血 ${s.zoneDamage} · 剩余血量 ${s.hp}</span></div>`
-        ).join('') + `<div class="res-tip">对局时长 ${fmtTime(r.time)} · 按 R 重开</div>`;
+        ).join('') + `<div class="res-tip">对局时长 ${fmtTime(r.time)} · 按 R 或点击「重新开始」再来一局</div>`;
         this.result.hidden = false;
       } else if (e.phase === 'running' && this.lastShown) {
         this.lastShown = false;
