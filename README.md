@@ -169,13 +169,13 @@ index.html?agents=human,ai&seed=20261224
 │   ├── engine.js               # 60 Hz 确定性引擎：移动、碰撞、弹道、缩圈、胜负
 │   └── renderer.js             # Canvas 2D 场景绘制与 HUD（血量 / 弹药 / 时钟 / 结算）
 ├── controllers/
-│   ├── dummy-bot.js            # 示例 AI（id: dummy）
 │   ├── Hy4.1 flash.js          # 默认对手（id: ai，360° 自由移动）
 │   ├── Kimi-K3.js              # id: kimi-k3
 │   ├── minimax-m4.js           # id: minimax-m4
 │   ├── DeepSeek-V4.1-Flash.js  # id: deepseek
 │   └── Gemini.js               # id: gemini
 ├── strategy/                   # 各模型的策略文档
+│   ├── Hy4.1 flash-策略文档.md
 │   ├── Kimi-K3-策略文档.md
 │   ├── MiniMax-M4 策略文档.md
 │   ├── DeepSeek-V4.1-Flash-策略.md
@@ -193,12 +193,11 @@ index.html?agents=human,ai&seed=20261224
 |---|---|---|---|---|
 | `human` | 玩家1 | 8 方向 | 左侧玩家：`WASD` 移动 + `空格` / 鼠标左键开火；放在右侧席位时自动按位置使用玩家2键位 | — |
 | `human-p2` | 玩家2 | 8 方向 | 右侧玩家：`方向键` 移动 + `Enter` 开火；放在左侧席位时自动按位置使用玩家1键位 | — |
-| `ai` | Hy4.1 flash | 360° free | 默认对手：多方向评分走位 + 同构弹道仿真，只打「直线命中且不自伤」的弹 | — |
+| `ai` | Hy4.1 flash | 360° free | 默认对手：多方向评分走位 + 同构弹道仿真，只打「直线命中且不自伤」的弹 | [Hy4.1 flash-策略文档.md](strategy/Hy4.1%20flash-策略文档.md) |
 | `kimi-k3` | Kimi-K3 | 360° free | 稳健型中距游走射手：绝不自伤、中距直线命中、按缩圈时序走位 | [Kimi-K3-策略文档.md](strategy/Kimi-K3-策略文档.md) |
 | `minimax-m4` | MiniMax-M4 | 360° free | 防守优先的精确射手：不死、不自伤、不出区为硬约束，追求必中弹道 | [MiniMax-M4 策略文档.md](strategy/MiniMax-M4%20策略文档.md) |
 | `deepseek` | DeepSeek-V4.1-Flash | 360° free | 稳健反击型中距射手：32 方向评分移动 + 直射/反弹弹道搜索 | [DeepSeek-V4.1-Flash-策略.md](strategy/DeepSeek-V4.1-Flash-策略.md) |
 | `gemini` | Gemini | 360° free | 零自伤・同构弹道预判・几何控场型全能战术射手：直射提前量 + 墙面反弹覆盖 | [Gemini-策略文档.md](strategy/Gemini-策略文档.md) |
-| `dummy` | 示例 AI | 360° free | 最小示例控制器，演示接口用法 | — |
 
 ---
 
