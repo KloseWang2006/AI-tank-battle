@@ -35,109 +35,34 @@
 
   const clamp = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
 
-  // ---- 几何：墙段 -> AABB（与引擎一致） ----
-  function wallToRect(w) {
-    return w.y1 === w.y2
-      ? { x1: Math.min(w.x1, w.x2), y1: w.y1 - WALL_HALF, x2: Math.max(w.x1, w.x2), y2: w.y1 + WALL_HALF }
-      : { x1: w.x1 - WALL_HALF, y1: Math.min(w.y1, w.y2), x2: w.x1 + WALL_HALF, y2: Math.max(w.y1, w.y2) };
-  }
-
-  // 虚空屏障四边（厚度 6px），仅激活且由内向外时生效
-  function barrierRects(cz) {
-    const h = 3;
-    return [
-      { x1: cz.x, y1: cz.y - h, x2: cz.x + cz.w, y2: cz.y + h, side: 'top' },
-      { x1: cz.x, y1: cz.y + cz.h - h, x2: cz.x + cz.w, y2: cz.y + cz.h + h, side: 'bottom' },
-      { x1: cz.x - h, y1: cz.y, x2: cz.x + h, y2: cz.y + cz.h, side: 'left' },
-      { x1: cz.x + cz.w - h, y1: cz.y, x2: cz.x + cz.w + h, y2: cz.y + cz.h, side: 'right' }
-    ];
-  }
-
-  function circleRectHit(cx, cy, r, rect) {
-    const nx = clamp(cx, rect.x1, rect.x2);
-    const ny = clamp(cy, rect.y1, rect.y2);
-    const dx = cx - nx, dy = cy - ny;
-    return dx * dx + dy * dy < r * r;
-  }
-
-  // 与引擎 pushOutOfRect 同构：把圆推出矩形并返回法线
-  function pushOutOfRect(body, rect, r) {
-    const nx = clamp(body.x, rect.x1, rect.x2);
-    const ny = clamp(body.y, rect.y1, rect.y2);
-    let dx = body.x - nx, dy = body.y - ny;
-    const d = Math.hypot(dx, dy);
-    if (d < 1e-6) {
-      const dl = body.x - rect.x1, dr = rect.x2 - body.x;
-      const dt = body.y - rect.y1, db = rect.y2 - body.y;
-      const m = Math.min(dl, dr, dt, db);
-      if (m === dl) { body.x = rect.x1 - r - 0.5; return { nx: -1, ny: 0 }; }
-      if (m === dr) { body.x = rect.x2 + r + 0.5; return { nx: 1, ny: 0 }; }
-      if (m === dt) { body.y = rect.y1 - r - 0.5; return { nx: 0, ny: -1 }; }
-      body.y = rect.y2 + r + 0.5; return { nx: 0, ny: 1 };
-    }
-    const ux = dx / d, uy = dy / d;
-    body.x = nx + ux * (r + 0.5);
-    body.y = ny + uy * (r + 0.5);
-    return { nx: ux, ny: uy };
-  }
+  // 弹道物理统一来自深模块 src/ballistics.js（墙体矩形 / 圆-矩形碰撞 / 子步反弹）
+  const B = root.TankArena.Ballistics;
+  const circleRectHit = B.circleRectHit;
 
   function insideRect(x, y, r) {
     return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
   }
 
-  // ---- 与引擎同构的子弹弹道仿真 ----
+  function buildSimWorld(walls) {
+    return B.createWorld({
+      walls, wallThick: WALL_HALF * 2, bulletRadius: BULLET_R, bounceImmune: BOUNCE_IMMUNE,
+      arenaWidth: ARENA_W, arenaHeight: ARENA_H, cell: 80, cols: 12, rows: 8
+    });
+  }
+
+  // ---- 与引擎同构的子弹弹道仿真（推进规则复用 src/ballistics.js） ----
   // onStep(x, y, bouncesUsed, t) 返回 true 表示提前终止
   function simulateBullet(env, b, horizon, onStep) {
-    let x = b.x, y = b.y, vx = b.vx, vy = b.vy;
-    let bounces = b.bouncesLeft, immune = 0, t = 0;
+    const p = { x: b.x, y: b.y, vx: b.vx, vy: b.vy, bouncesLeft: b.bouncesLeft, bounceImmune: 0 };
+    let t = 0;
     const steps = Math.ceil(horizon / SUB_DT);
     for (let s = 0; s < steps; s++) {
       t += SUB_DT;
-      immune = Math.max(0, immune - SUB_DT);
-      const prevX = x, prevY = y;
-      x += vx * SUB_DT;
-      y += vy * SUB_DT;
-
-      // 场地边界（镜面反弹，耗尽即消亡）
-      let hitBoundary = false;
-      if (x < BULLET_R) { x = BULLET_R; vx = Math.abs(vx); hitBoundary = true; }
-      else if (x > ARENA_W - BULLET_R) { x = ARENA_W - BULLET_R; vx = -Math.abs(vx); hitBoundary = true; }
-      if (y < BULLET_R) { y = BULLET_R; vy = Math.abs(vy); hitBoundary = true; }
-      else if (y > ARENA_H - BULLET_R) { y = ARENA_H - BULLET_R; vy = -Math.abs(vy); hitBoundary = true; }
-      if (hitBoundary) {
-        if (bounces <= 0) return { dead: true, t };
-        if (immune <= 0) { bounces -= 1; immune = BOUNCE_IMMUNE; }
-      } else {
-        // 墙体
-        let hitRect = null;
-        for (const rect of env.wallRects) {
-          if (circleRectHit(x, y, BULLET_R, rect)) { hitRect = rect; break; }
-        }
-        // 单向虚空屏障：仅激活、子弹上一子步在区域内、且朝外运动时生效
-        if (!hitRect && env.barrierActive &&
-            prevX >= env.cz.x && prevX <= env.cz.x + env.cz.w &&
-            prevY >= env.cz.y && prevY <= env.cz.y + env.cz.h) {
-          for (const rect of env.barrierRects) {
-            if (!circleRectHit(x, y, BULLET_R, rect)) continue;
-            const outward = (rect.side === 'left' && vx < 0) ||
-                            (rect.side === 'right' && vx > 0) ||
-                            (rect.side === 'top' && vy < 0) ||
-                            (rect.side === 'bottom' && vy > 0);
-            if (outward) { hitRect = rect; break; }
-          }
-        }
-        if (hitRect) {
-          if (bounces <= 0) return { dead: true, t };
-          const body = { x, y };
-          const n = pushOutOfRect(body, hitRect, BULLET_R);
-          x = body.x; y = body.y;
-          if (Math.abs(n.nx) > Math.abs(n.ny)) vx = -vx; else vy = -vy;
-          if (immune <= 0) { bounces -= 1; immune = BOUNCE_IMMUNE; }
-        }
-      }
-
-      const bouncesUsed = MAX_BOUNCES - bounces;
-      if (onStep(x, y, bouncesUsed, t)) return { dead: false, hit: true, t, bouncesUsed };
+      p.bounceImmune = Math.max(0, p.bounceImmune - SUB_DT);
+      const res = B.step(p, env.world, SUB_DT);
+      if (res.dead) return { dead: true, t };
+      const bouncesUsed = MAX_BOUNCES - p.bouncesLeft;
+      if (onStep(p.x, p.y, bouncesUsed, t)) return { dead: false, hit: true, t, bouncesUsed };
     }
     return { dead: false, t: horizon };
   }
@@ -152,6 +77,7 @@
       let lastFireTick = -999;                 // 开火冷却追踪（引擎另有强制，双保险）
       let prevEnemyPos = new Map();            // id -> {x, y}（估算敌速用于提前量）
       let enemyVel = new Map();                // id -> {vx, vy}
+      let simWorld = null;                     // 墙体 world（墙段静态，首次决策时构建一次）
       let weaveSign = ctx.rng() < 0.5 ? 1 : -1; // 蛇形方向（初始随机）
       let lastWeaveFlip = 0;
 
@@ -188,12 +114,8 @@
           prevEnemyPos.set(e.id, { x: e.x, y: e.y });
         }
 
-        const env = {
-          wallRects: state.walls.map(wallToRect),
-          cz: state.centerZone,
-          barrierActive: state.centerBarrierActive === true,
-          barrierRects: barrierRects(state.centerZone)
-        };
+        if (!simWorld) simWorld = buildSimWorld(state.walls);
+        const env = { world: simWorld, wallRects: simWorld.rects };
 
         const hp = self.hp;
         const tick = state.tick;

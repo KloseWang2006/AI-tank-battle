@@ -14,42 +14,17 @@
   }
   const clamp = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
 
-  const WALL_RECTS = CFG.walls.map(w => {
-    const h = CFG.wallThick / 2;
-    return w.y1 === w.y2
-      ? { x1: Math.min(w.x1, w.x2), y1: w.y1 - h, x2: Math.max(w.x1, w.x2), y2: w.y1 + h }
-      : { x1: w.x1 - h, y1: Math.min(w.y1, w.y2), x2: w.x1 + h, y2: Math.max(w.y1, w.y2) };
+  // 弹道物理统一来自深模块 src/ballistics.js（墙体几何 / 圆-矩形碰撞 / 投射物推进 / 坦克推出）
+  const B = TA.Ballistics;
+  const WORLD = B.createWorld({
+    walls: CFG.walls, wallThick: CFG.wallThick, bulletRadius: CFG.bulletRadius,
+    bounceImmune: CFG.bounceImmune, arenaWidth: CFG.arenaWidth, arenaHeight: CFG.arenaHeight,
+    cell: CFG.CELL, cols: CFG.COLS, rows: CFG.ROWS
   });
+  const WALL_RECTS = WORLD.rects;
 
   // 中心黄色区域仅作视觉标识，不参与任何碰撞
   const CZ = CFG.centerZone;
-
-  function pushOutOfRect(body, rect, r) {
-    const nx = clamp(body.x, rect.x1, rect.x2);
-    const ny = clamp(body.y, rect.y1, rect.y2);
-    let dx = body.x - nx, dy = body.y - ny;
-    const d = Math.hypot(dx, dy);
-    if (d < 1e-6) {
-      const dl = body.x - rect.x1, dr = rect.x2 - body.x;
-      const dt = body.y - rect.y1, db = rect.y2 - body.y;
-      const m = Math.min(dl, dr, dt, db);
-      if (m === dl) { body.x = rect.x1 - r - 0.5; return { nx: -1, ny: 0 }; }
-      if (m === dr) { body.x = rect.x2 + r + 0.5; return { nx: 1, ny: 0 }; }
-      if (m === dt) { body.y = rect.y1 - r - 0.5; return { nx: 0, ny: -1 }; }
-      body.y = rect.y2 + r + 0.5; return { nx: 0, ny: 1 };
-    }
-    const ux = dx / d, uy = dy / d;
-    body.x = nx + ux * (r + 0.5);
-    body.y = ny + uy * (r + 0.5);
-    return { nx: ux, ny: uy };
-  }
-
-  function circleRectHit(cx, cy, r, rect) {
-    const nx = clamp(cx, rect.x1, rect.x2);
-    const ny = clamp(cy, rect.y1, rect.y2);
-    const dx = cx - nx, dy = cy - ny;
-    return dx * dx + dy * dy < r * r;
-  }
 
   // 8 方向量化：吸附到最近的 45° 倍数
   const quantizeAngle = a => Math.round(a / (Math.PI / 4)) * (Math.PI / 4);
@@ -64,9 +39,7 @@
     const cx = Math.cos(angle), cy = Math.sin(angle);
     for (let s = 0; s <= dist; s += 4) {
       const px = x + cx * s, py = y + cy * s;
-      for (const rect of WALL_RECTS) {
-        if (circleRectHit(px, py, CFG.bulletRadius + 2, rect)) return true;
-      }
+      if (WORLD.hitWall(px, py, CFG.bulletRadius + 2)) return true;
     }
     return false;
   }
@@ -304,13 +277,14 @@
         if (!l.alive) continue;
         for (let s = 0; s < n && l.alive; s++) {
           l.bounceImmune = Math.max(0, l.bounceImmune - sub);
-          const prev = { x: l.x, y: l.y };
           const vx0 = l.vx, vy0 = l.vy;
-          l.x += l.vx * sub;
-          l.y += l.vy * sub;
-          const deadBoundary = this.resolveBulletBoundary(l);
-          const deadWall = deadBoundary ? false : this.resolveBulletBarriers(l, prev);
-          if (deadBoundary || deadWall) {
+          const res = B.step(l, WORLD, sub);
+          if (res.bouncedEdge) this.emitEffect('bounce', l.x, l.y, l.color);
+          if (res.bouncedWall) {
+            this.emitEffect('bounce', l.x, l.y, l.color);
+            this.onEvent('bounce', { bullet: l });
+          }
+          if (res.dead) {
             l.verts.push({ x: l.x, y: l.y });
             l.alive = false; l.fade = 0;
             break;
@@ -335,9 +309,7 @@
           const x = (gx + 0.5) * CFG.CELL, y = (gy + 0.5) * CFG.CELL;
           if (x < z.x + pr || x > z.x + z.w - pr || y < z.y + pr || y > z.y + z.h - pr) continue;
           let walkable = true;
-          for (const r of WALL_RECTS) {
-            if (circleRectHit(x, y, CFG.tankRadius + 2, r)) { walkable = false; break; }
-          }
+          if (WORLD.hitWall(x, y, CFG.tankRadius + 2)) walkable = false;
           if (!walkable) continue;
           if (this.tanks.some(t => t.alive && Math.hypot(t.x - x, t.y - y) < CFG.tankRadius + pr + 4)) continue;
           if (this.pickups.some(p => Math.hypot(p.x - x, p.y - y) < pr * 2 + 4)) continue;
@@ -456,13 +428,13 @@
         let dead = b.life >= CFG.bulletLifetime;
         const sub = dt / SUBSTEPS;
         for (let s = 0; s < SUBSTEPS && !dead; s++) {
-          const prev = { x: b.x, y: b.y };
-          b.x += b.vx * sub;
-          b.y += b.vy * sub;
-          dead = this.resolveBulletBoundary(b);
-          if (dead) break;
-          dead = this.resolveBulletBarriers(b, prev);
-          if (dead) break;
+          const res = B.step(b, WORLD, sub);
+          if (res.bouncedEdge) this.emitEffect('bounce', b.x, b.y, b.color);
+          if (res.bouncedWall) {
+            this.emitEffect('bounce', b.x, b.y, b.color);
+            this.onEvent('bounce', { bullet: b });
+          }
+          if (res.dead) { dead = true; break; }
           dead = this.resolveBulletTanks(b);
         }
         if (dead) this.bullets.splice(i, 1);
@@ -507,64 +479,11 @@
     }
 
     resolveTankWalls(tank) {
-      const r = CFG.tankRadius;
-      tank.x = clamp(tank.x, r, CFG.arenaWidth - r);
-      tank.y = clamp(tank.y, r, CFG.arenaHeight - r);
-      for (let k = 0; k < 3; k++) {
-        let pushed = false;
-        for (const rect of WALL_RECTS) {
-          if (circleRectHit(tank.x, tank.y, r, rect)) {
-            pushOutOfRect(tank, rect, r);
-            pushed = true;
-          }
-        }
-        tank.x = clamp(tank.x, r, CFG.arenaWidth - r);
-        tank.y = clamp(tank.y, r, CFG.arenaHeight - r);
-        if (!pushed) break;
-      }
-    }
-
-    resolveBulletBoundary(b) {
-      const r = CFG.bulletRadius;
-      let hit = false;
-      if (b.x < r) { b.x = r; b.vx = Math.abs(b.vx); hit = true; }
-      else if (b.x > CFG.arenaWidth - r) { b.x = CFG.arenaWidth - r; b.vx = -Math.abs(b.vx); hit = true; }
-      if (b.y < r) { b.y = r; b.vy = Math.abs(b.vy); hit = true; }
-      else if (b.y > CFG.arenaHeight - r) { b.y = CFG.arenaHeight - r; b.vy = -Math.abs(b.vy); hit = true; }
-      if (hit) {
-        if (b.bouncesLeft <= 0) return true;
-        if (b.bounceImmune <= 0) {
-          b.bouncesLeft -= 1;
-          b.bounceImmune = CFG.bounceImmune;
-          this.emitEffect('bounce', b.x, b.y, b.color);
-        }
-      }
-      return false;
+      B.resolveCircle(tank, CFG.tankRadius, WORLD);
     }
 
     zoneBarrierActive() {
       return false; // 中心区域仅作视觉标识
-    }
-
-    resolveBulletBarriers(b) {
-      const r = CFG.bulletRadius;
-      let hitRect = null;
-      for (const rect of WALL_RECTS) {
-        if (circleRectHit(b.x, b.y, r, rect)) { hitRect = rect; break; }
-      }
-      if (!hitRect) return false;
-      if (b.bouncesLeft <= 0) return true;
-      const n = pushOutOfRect(b, hitRect, r);
-      // 物理上必须离开墙面；免疫期内（同一弹射的墙角）不再重复扣次数
-      if (Math.abs(n.nx) > Math.abs(n.ny)) b.vx = -b.vx;
-      else b.vy = -b.vy;
-      if (b.bounceImmune <= 0) {
-        b.bouncesLeft -= 1;
-        b.bounceImmune = CFG.bounceImmune;
-        this.emitEffect('bounce', b.x, b.y, b.color);
-        this.onEvent('bounce', { bullet: b });
-      }
-      return false;
     }
 
     resolveBulletTanks(b, source = 'bullet') {

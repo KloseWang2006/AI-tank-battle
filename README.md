@@ -164,6 +164,7 @@ index.html?agents=human,ai&seed=20261224
 ├── styles.css                  # 页面 / 面板 / 开始界面 / 结算面板样式
 ├── src/
 │   ├── config.js               # 全部数值、38 段内墙、出生点、缩圈配置
+│   ├── ballistics.js           # 弹道物理深模块：墙矩形/分桶、圆-矩形碰撞、子步反弹、坦克推出（引擎与控制器共用）
 │   ├── controller.js           # 控制器接口、内置双人控制器（玩家1 WASD+空格 / 玩家2 方向键+Enter）
 │   ├── engine.js               # 60 Hz 确定性引擎：移动、碰撞、弹道、缩圈、胜负
 │   └── renderer.js             # Canvas 2D 场景绘制与 HUD（血量 / 弹药 / 时钟 / 结算）
@@ -206,6 +207,7 @@ index.html?agents=human,ai&seed=20261224
 - **零依赖**：原生 HTML + CSS + JavaScript（Classic `<script>`，无模块打包、无框架、无后端）。
 - **渲染**：Canvas 2D，按 `devicePixelRatio` 设置画布分辨率；`object-fit` 等比适配容器。
 - **逻辑**：`requestAnimationFrame` 驱动 + 固定步长累加器（`dt = 1/60 s`），每 tick 依次处理：控制器决策 → 移动/瞄准/装填/开火 → 坦克软分离 → 子弹 2 子步推进（边界/墙体反弹、命中检测）→ 区外扣血 → 胜负判定。
+- **单一弹道实现**：墙段 → 墙矩形 / 网格分桶、圆-矩形碰撞与推出、投射物子步推进（边界/墙体镜面反弹、弹射次数与免疫）全部收在 `src/ballistics.js`（`TankArena.Ballistics`）；引擎与 5 个 AI 控制器做走位/弹道推演时调用同一份实现，规则数值只在 `src/config.js` 定义一次。
 - **时序口径**：引擎每个 tick **先移动车体、后开火**，炮口基于移动后的车体位置生成（偏移 23 px）；做弹道仿真时需以移动后的预测位置为原点。
 
 ---

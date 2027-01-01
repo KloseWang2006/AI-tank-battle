@@ -26,7 +26,6 @@
   const BULLET_LIFETIME = CFG.bulletLifetime || 3.0;
   const IMMUNE_TIME = CFG.bounceImmune || 0.05;
   const FIRE_COOLDOWN = CFG.fireCooldown || 0.4;
-  const CZ_BORDER = (CFG.centerZone && CFG.centerZone.borderThick) || 6;
   const ZONES = CFG.safeZones || [
     { wait: 12, shrink: 10, grid: [1, 1, 10, 6] },
     { wait: 12, shrink: 10, grid: [3, 2, 6, 4] },
@@ -38,46 +37,21 @@
   const MAX_LASER = PICKUP_DEF.maxLaserCharges || 1;
   const PICKUP_REACH = TANK_R + PICKUP_RADIUS; // 30
 
-  function circleRectHit(cx, cy, r, rect) {
-    const nx = clamp(cx, rect.x1, rect.x2), ny = clamp(cy, rect.y1, rect.y2);
-    const dx = cx - nx, dy = cy - ny;
-    return dx * dx + dy * dy < r * r;
-  }
+  // 弹道物理统一来自深模块 src/ballistics.js（墙体索引 / 圆-矩形碰撞 / 子步反弹）
+  const B = TA.Ballistics;
+  const circleRectHit = B.circleRectHit;
 
+  // 保留原调用签名（写入 out 法线），底层复用共享推出实现
   function pushOutOfRectInto(body, rect, r, out) {
-    const nx = clamp(body.x, rect.x1, rect.x2), ny = clamp(body.y, rect.y1, rect.y2);
-    const dx = body.x - nx, dy = body.y - ny;
-    const d = Math.sqrt(dx * dx + dy * dy);
-    if (d < 1e-6) {
-      const dl = body.x - rect.x1, dr = rect.x2 - body.x;
-      const dt = body.y - rect.y1, db = rect.y2 - body.y;
-      const m = Math.min(dl, dr, dt, db);
-      if (m === dl) { body.x = rect.x1 - r - 0.5; out.nx = -1; out.ny = 0; return; }
-      if (m === dr) { body.x = rect.x2 + r + 0.5; out.nx = 1; out.ny = 0; return; }
-      if (m === dt) { body.y = rect.y1 - r - 0.5; out.nx = 0; out.ny = -1; return; }
-      body.y = rect.y2 + r + 0.5; out.nx = 0; out.ny = 1; return;
-    }
-    const ux = dx / d, uy = dy / d;
-    body.x = nx + ux * (r + 0.5);
-    body.y = ny + uy * (r + 0.5);
-    out.nx = ux; out.ny = uy;
+    const n = B.pushOutOfRect(body, rect, r);
+    out.nx = n.nx; out.ny = n.ny;
   }
 
   function buildWallIndex(walls) {
-    const rects = walls.map(w => w.y1 === w.y2
-      ? { x1: Math.min(w.x1, w.x2), y1: w.y1 - WALL_HALF, x2: Math.max(w.x1, w.x2), y2: w.y1 + WALL_HALF }
-      : { x1: w.x1 - WALL_HALF, y1: Math.min(w.y1, w.y2), x2: w.x1 + WALL_HALF, y2: Math.max(w.y1, w.y2) });
-    const buckets = new Array(COLS * ROWS);
-    for (let i = 0; i < buckets.length; i++) buckets[i] = [];
-    const MARGIN = 24;
-    for (let i = 0; i < rects.length; i++) {
-      const r = rects[i];
-      const c0 = clamp(Math.floor((r.x1 - MARGIN) / CELL), 0, COLS - 1);
-      const c1 = clamp(Math.floor((r.x2 + MARGIN) / CELL), 0, COLS - 1);
-      const r0 = clamp(Math.floor((r.y1 - MARGIN) / CELL), 0, ROWS - 1);
-      const r1 = clamp(Math.floor((r.y2 + MARGIN) / CELL), 0, ROWS - 1);
-      for (let ry = r0; ry <= r1; ry++) for (let cx = c0; cx <= c1; cx++) buckets[ry * COLS + cx].push(i);
-    }
+    const world = B.createWorld({
+      walls, wallThick: WALL_HALF * 2, bulletRadius: BULLET_R, bounceImmune: IMMUNE_TIME,
+      arenaWidth: ARENA_W, arenaHeight: ARENA_H, cell: CELL, cols: COLS, rows: ROWS
+    });
     const vBlock = Array.from({ length: COLS + 1 }, () => new Uint8Array(ROWS));
     const hBlock = Array.from({ length: ROWS + 1 }, () => new Uint8Array(COLS));
     for (const w of walls) {
@@ -89,18 +63,11 @@
         if (gx > 0 && gx < COLS && y0 >= 0 && y0 < ROWS) vBlock[gx][y0] = 1;
       }
     }
-    return { rects, buckets, vBlock, hBlock };
+    return { rects: world.rects, buckets: world.buckets, world, vBlock, hBlock };
   }
 
   function findWallRect(wi, x, y, r) {
-    const cx = clamp(Math.floor(x / CELL), 0, COLS - 1);
-    const cy = clamp(Math.floor(y / CELL), 0, ROWS - 1);
-    const b = wi.buckets[cy * COLS + cx];
-    for (let i = 0; i < b.length; i++) {
-      const rect = wi.rects[b[i]];
-      if (circleRectHit(x, y, r, rect)) return rect;
-    }
-    return null;
+    return wi.world.hitWall(x, y, r);
   }
 
   function clearanceAt(wi, x, y) {
@@ -114,16 +81,6 @@
       if (d < best) best = d;
     }
     return best;
-  }
-
-  function buildCenterRects(cz) {
-    const c = CZ_BORDER / 2;
-    return [
-      { x1: cz.x, y1: cz.y - c, x2: cz.x + cz.w, y2: cz.y + c, side: 'top' },
-      { x1: cz.x, y1: cz.y + cz.h - c, x2: cz.x + cz.w, y2: cz.y + cz.h + c, side: 'bottom' },
-      { x1: cz.x - c, y1: cz.y, x2: cz.x + c, y2: cz.y + cz.h, side: 'left' },
-      { x1: cz.x + cz.w - c, y1: cz.y, x2: cz.x + cz.w + c, y2: cz.y + cz.h, side: 'right' }
-    ];
   }
 
   const insideCZ = (x, y, cz) => x >= cz.x && x <= cz.x + cz.w && y >= cz.y && y <= cz.y + cz.h;
@@ -214,48 +171,20 @@
     return { xs, ys, n: ticks };
   }
 
-  // 与引擎同构的子弹推进：每 tick 2 个子步（1/120 s），逐 tick 扣减弹射免疫。
+  // 子步弹道推进复用 src/ballistics.js；此处只保留引擎同构的 tick 节拍（每 tick 2 子步、逐 tick 扣减弹射免疫）
+  // 以及命中判定 / onStep 回调。
   function runBullet(sim, x, y, vx, vy, bouncesLeft, immune, maxTime, withTanks, onStep) {
-    const W = sim.W, H = sim.H, wi = sim.wallIdx, centerRects = sim.centerRects;
-    const cz = sim.cz, active = sim.active;
+    const wi = sim.wallIdx;
     const maxTicks = Math.ceil(maxTime / TICK_DT);
-    const body = { x: 0, y: 0 };
-    const outN = { nx: 0, ny: 0 };
+    const p = { x, y, vx, vy, bouncesLeft, bounceImmune: immune };
     let life = 0;
     for (let tick = 1; tick <= maxTicks; tick++) {
       life += TICK_DT;
       if (life >= sim.lifetime - 1e-9) return null;
-      immune = Math.max(0, immune - TICK_DT);
+      p.bounceImmune = Math.max(0, p.bounceImmune - TICK_DT);
       for (let s = 0; s < 2; s++) {
-        const prevX = x, prevY = y;
-        x += vx * SUB_DT; y += vy * SUB_DT;
-        let hitBound = false;
-        if (x < BULLET_R) { x = BULLET_R; vx = Math.abs(vx); hitBound = true; }
-        else if (x > W - BULLET_R) { x = W - BULLET_R; vx = -Math.abs(vx); hitBound = true; }
-        if (y < BULLET_R) { y = BULLET_R; vy = Math.abs(vy); hitBound = true; }
-        else if (y > H - BULLET_R) { y = H - BULLET_R; vy = -Math.abs(vy); hitBound = true; }
-        if (hitBound) {
-          if (bouncesLeft <= 0) return null;
-          if (immune <= 0) { bouncesLeft--; immune = sim.immuneTime; }
-        }
-        let hr = findWallRect(wi, x, y, BULLET_R);
-        if (!hr && active && prevX >= cz.x && prevX <= cz.x + cz.w && prevY >= cz.y && prevY <= cz.y + cz.h) {
-          for (let ci = 0; ci < centerRects.length; ci++) {
-            const r = centerRects[ci];
-            if (!circleRectHit(x, y, BULLET_R, r)) continue;
-            const outward = (r.side === 'left' && vx < 0) || (r.side === 'right' && vx > 0) ||
-                            (r.side === 'top' && vy < 0) || (r.side === 'bottom' && vy > 0);
-            if (outward) { hr = r; break; }
-          }
-        }
-        if (hr) {
-          if (bouncesLeft <= 0) return null;
-          body.x = x; body.y = y;
-          pushOutOfRectInto(body, hr, BULLET_R, outN);
-          x = body.x; y = body.y;
-          if (Math.abs(outN.nx) > Math.abs(outN.ny)) vx = -vx; else vy = -vy;
-          if (immune <= 0) { bouncesLeft--; immune = sim.immuneTime; }
-        }
+        const res = B.step(p, wi.world, SUB_DT);
+        if (res.dead) return null;
         const t = (tick - 1) * TICK_DT + (s + 1) * SUB_DT;
         if (withTanks) {
           const tanks = sim.tanks;
@@ -269,14 +198,14 @@
               if (idx < n) { tx = tk.lead.xs[idx]; ty = tk.lead.ys[idx]; }
               else { tx = tk.lead.xs[n - 1]; ty = tk.lead.ys[n - 1]; }
             }
-            const ddx = x - tx, ddy = y - ty;
+            const ddx = p.x - tx, ddy = p.y - ty;
             if (ddx * ddx + ddy * ddy <= HIT_R2) {
-              return { hitId: tk.id, t, x, y, bouncesUsed: sim.bouncesInit - bouncesLeft };
+              return { hitId: tk.id, t, x: p.x, y: p.y, bouncesUsed: sim.bouncesInit - p.bouncesLeft };
             }
           }
         }
         if (onStep) {
-          const cont = onStep(x, y, t);
+          const cont = onStep(p.x, p.y, t);
           if (cont === false) return null;
         }
       }
@@ -566,7 +495,7 @@
     color: '#5b8cff',
     movementMode: 'free',
     create() {
-      let wi = null, centerRects = null, centerZoneCache = null;
+      let wi = null;
       let wallLines = null;
       let lastFireTime = -10, lastFireTick = -100;
       let lastMoveAngle = null;
@@ -590,15 +519,6 @@
 
       function ensureInit(state) {
         if (!wi) { wi = buildWallIndex(state.walls); wallLines = buildWallLines(wi); }
-        if (!centerRects) {
-          centerZoneCache = state.centerZone;
-          centerRects = buildCenterRects(centerZoneCache);
-        }
-        if (centerZoneCache && (state.centerZone.x !== centerZoneCache.x || state.centerZone.y !== centerZoneCache.y ||
-            state.centerZone.w !== centerZoneCache.w || state.centerZone.h !== centerZoneCache.h)) {
-          centerZoneCache = state.centerZone;
-          centerRects = buildCenterRects(centerZoneCache);
-        }
       }
 
       function decide(state) {
@@ -620,8 +540,8 @@
         const mySide = me.x < cz.x ? -1 : (me.x > cz.x + cz.w ? 1 : 0);
         const clearanceMe = clearanceAt(wi, me.x, me.y);
         const sim = {
-          W: state.arena.width, H: state.arena.height, wallIdx: wi, centerRects,
-          cz, active, bs: BS, bouncesInit: BOUNCES, lifetime: BULLET_LIFETIME,
+          W: state.arena.width, H: state.arena.height, wallIdx: wi,
+          bs: BS, bouncesInit: BOUNCES, lifetime: BULLET_LIFETIME,
           immuneTime: IMMUNE_TIME, tanks: state.tanks, meId: me.id, me
         };
         // 激光高速飞行（LS=4×弹速）：无存活时间上限，走完全部弹射后撞墙/边界/命中才消失。
@@ -1214,7 +1134,7 @@
 
           if (gate) {
             const simShot = {
-              W: sim.W, H: sim.H, wallIdx: wi, centerRects, cz, active, bs: laserShot ? LS : BS,
+              W: sim.W, H: sim.H, wallIdx: wi, bs: laserShot ? LS : BS,
               bouncesInit: BOUNCES, lifetime: laserShot ? Infinity : BULLET_LIFETIME, immuneTime: IMMUNE_TIME,
               meId: me.id, me: shotMe,
               tanks: state.tanks.map(t => t.id === me.id

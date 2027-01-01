@@ -21,6 +21,9 @@
   'use strict';
   var TA = root.TankArena;
   if (!TA || typeof TA.registerController !== 'function') return;
+  // 弹道物理统一来自深模块 src/ballistics.js（墙体矩形 / 圆-矩形碰撞 / 子步反弹 / 坦克推出）
+  var BK = TA.Ballistics;
+  var circleRectHit = BK.circleRectHit;
 
   var DT = 1 / 60;
   var SUBSTEPS = 2;
@@ -50,7 +53,6 @@
     var MUZZLE = TANK_R + 8;                    // 23 px 炮口出生距离
     var COOLDOWN_TICKS = Math.ceil((CFG.fireCooldown || 0.4) / DT); // 24 tick
     var WALL_HALF = (CFG.wallThick || 11) / 2;
-    var BORDER_HALF = ((CFG.centerZone && CFG.centerZone.borderThick) || 6) / 2;
 
     // ---- 策略常量（由上述数值推导，非写死规则） ----
     var SELF_GUARD_R = HIT_R + 6;               // 自伤校验用加严半径
@@ -58,7 +60,6 @@
     var BULLET_HORIZON = 40;                    // 来弹预测 40 tick ≈ 0.67 s
     var MOVE_HORIZON = 28;                      // 移动前瞻 28 tick ≈ 0.47 s
     var SHOT_MAX_TICKS = Math.ceil(BULLET_LIFE / DT); // 240
-    var GRID_MARGIN = 24;                       // 子弹空间网格收录余量（> 子弹半径）
     var SCAN_STEP_DEG = 4;
     var SCAN_INTERVAL = 6;                      // 全角度扫描节流（tick）
     var SCAN_BUDGET_MS = 5;
@@ -83,136 +84,17 @@
     // =====================================================================
     function buildGeo(state) {
       var walls = state.walls || [];
-      var rects = [];
-      for (var i = 0; i < walls.length; i++) {
-        var w = walls[i];
-        if (w.y1 === w.y2) {
-          rects.push({
-            x1: Math.min(w.x1, w.x2), y1: w.y1 - WALL_HALF,
-            x2: Math.max(w.x1, w.x2), y2: w.y1 + WALL_HALF
-          });
-        } else {
-          rects.push({
-            x1: w.x1 - WALL_HALF, y1: Math.min(w.y1, w.y2),
-            x2: w.x1 + WALL_HALF, y2: Math.max(w.y1, w.y2)
-          });
-        }
-      }
-      // 子弹用空间网格（保持原数组顺序，保证「首个命中墙段」与引擎一致）
-      var grid = [];
-      for (var c = 0; c < COLS * ROWS; c++) grid.push([]);
-      for (var r = 0; r < rects.length; r++) {
-        var rc = rects[r];
-        var cx0 = clamp(Math.floor((rc.x1 - GRID_MARGIN) / CELL), 0, COLS - 1);
-        var cx1 = clamp(Math.floor((rc.x2 + GRID_MARGIN) / CELL), 0, COLS - 1);
-        var cy0 = clamp(Math.floor((rc.y1 - GRID_MARGIN) / CELL), 0, ROWS - 1);
-        var cy1 = clamp(Math.floor((rc.y2 + GRID_MARGIN) / CELL), 0, ROWS - 1);
-        for (var cy = cy0; cy <= cy1; cy++) {
-          for (var cx = cx0; cx <= cx1; cx++) grid[cy * COLS + cx].push(r);
-        }
-      }
+      var world = BK.createWorld({
+        walls: walls, wallThick: WALL_HALF * 2, bulletRadius: BULLET_R, bounceImmune: BOUNCE_IMMUNE,
+        arenaWidth: W, arenaHeight: H, cell: CELL, cols: COLS, rows: ROWS
+      });
       var cz = state.centerZone || CFG.centerZone || null;
-      var borders = [];
-      if (cz) {
-        borders = [
-          { x1: cz.x, y1: cz.y - BORDER_HALF, x2: cz.x + cz.w, y2: cz.y + BORDER_HALF, side: 'top' },
-          { x1: cz.x, y1: cz.y + cz.h - BORDER_HALF, x2: cz.x + cz.w, y2: cz.y + cz.h + BORDER_HALF, side: 'bottom' },
-          { x1: cz.x - BORDER_HALF, y1: cz.y, x2: cz.x + BORDER_HALF, y2: cz.y + cz.h, side: 'left' },
-          { x1: cz.x + cz.w - BORDER_HALF, y1: cz.y, x2: cz.x + cz.w + BORDER_HALF, y2: cz.y + cz.h, side: 'right' }
-        ];
-      }
-      geo = { rects: rects, grid: grid, cz: cz, borders: borders, wallCount: walls.length };
+      geo = { rects: world.rects, grid: world.buckets, world: world, cz: cz, wallCount: walls.length };
     }
 
-    function circleRectHit(cx, cy, r, rect) {
-      var nx = clamp(cx, rect.x1, rect.x2);
-      var ny = clamp(cy, rect.y1, rect.y2);
-      var dx = cx - nx, dy = cy - ny;
-      return dx * dx + dy * dy < r * r;
-    }
-
-    var pushN = { nx: 0, ny: 0 };
-    function pushOutOfRect(body, rect, r) {
-      var nx = clamp(body.x, rect.x1, rect.x2);
-      var ny = clamp(body.y, rect.y1, rect.y2);
-      var dx = body.x - nx, dy = body.y - ny;
-      var d = Math.sqrt(dx * dx + dy * dy);
-      if (d < 1e-6) {
-        var dl = body.x - rect.x1, dr = rect.x2 - body.x;
-        var dt = body.y - rect.y1, db = rect.y2 - body.y;
-        var m = Math.min(dl, dr, dt, db);
-        if (m === dl) { body.x = rect.x1 - r - 0.5; pushN.nx = -1; pushN.ny = 0; return; }
-        if (m === dr) { body.x = rect.x2 + r + 0.5; pushN.nx = 1; pushN.ny = 0; return; }
-        if (m === dt) { body.y = rect.y1 - r - 0.5; pushN.nx = 0; pushN.ny = -1; return; }
-        body.y = rect.y2 + r + 0.5; pushN.nx = 0; pushN.ny = 1; return;
-      }
-      var ux = dx / d, uy = dy / d;
-      body.x = nx + ux * (r + 0.5);
-      body.y = ny + uy * (r + 0.5);
-      pushN.nx = ux; pushN.ny = uy;
-    }
-
-    // =====================================================================
-    // 子弹推进（与 engine.js 同构）
-    // =====================================================================
-    function bulletBoundary(b) {
-      var hit = false;
-      if (b.x < BULLET_R) { b.x = BULLET_R; b.vx = Math.abs(b.vx); hit = true; }
-      else if (b.x > W - BULLET_R) { b.x = W - BULLET_R; b.vx = -Math.abs(b.vx); hit = true; }
-      if (b.y < BULLET_R) { b.y = BULLET_R; b.vy = Math.abs(b.vy); hit = true; }
-      else if (b.y > H - BULLET_R) { b.y = H - BULLET_R; b.vy = -Math.abs(b.vy); hit = true; }
-      if (hit) {
-        if (b.bouncesLeft <= 0) return true;               // 弹射耗尽 → 消失
-        if (b.bounceImmune <= 0) { b.bouncesLeft -= 1; b.bounceImmune = BOUNCE_IMMUNE; }
-      }
-      return false;
-    }
-
-    function bulletBarriers(b, prevX, prevY, barrierActive) {
-      var hitRect = null;
-      var cx = clamp(Math.floor(b.x / CELL), 0, COLS - 1);
-      var cy = clamp(Math.floor(b.y / CELL), 0, ROWS - 1);
-      var cell = geo.grid[cy * COLS + cx];
-      for (var i = 0; i < cell.length; i++) {
-        var rc = geo.rects[cell[i]];
-        if (circleRectHit(b.x, b.y, BULLET_R, rc)) { hitRect = rc; break; }
-      }
-      // 虚空屏障：仅「由内向外」反弹，外部子弹可射入
-      if (!hitRect && barrierActive && geo.cz &&
-          prevX >= geo.cz.x && prevX <= geo.cz.x + geo.cz.w &&
-          prevY >= geo.cz.y && prevY <= geo.cz.y + geo.cz.h) {
-        for (var j = 0; j < geo.borders.length; j++) {
-          var br = geo.borders[j];
-          if (!circleRectHit(b.x, b.y, BULLET_R, br)) continue;
-          var outward = (br.side === 'left' && b.vx < 0) || (br.side === 'right' && b.vx > 0) ||
-                        (br.side === 'top' && b.vy < 0) || (br.side === 'bottom' && b.vy > 0);
-          if (outward) { hitRect = br; break; }
-        }
-      }
-      if (!hitRect) return false;
-      if (b.bouncesLeft <= 0) return true;
-      pushOutOfRect(b, hitRect, BULLET_R);
-      if (Math.abs(pushN.nx) > Math.abs(pushN.ny)) b.vx = -b.vx; else b.vy = -b.vy;
-      if (b.bounceImmune <= 0) { b.bouncesLeft -= 1; b.bounceImmune = BOUNCE_IMMUNE; }
-      return false;
-    }
-
-    // =====================================================================
-    // 坦克移动（与 engine.js 同构，全墙段遍历保证一致）
-    // =====================================================================
+    // 坦克移动推出（与引擎同源，复用 src/ballistics.js）
     function tankResolve(p) {
-      p.x = clamp(p.x, TANK_R, W - TANK_R);
-      p.y = clamp(p.y, TANK_R, H - TANK_R);
-      for (var k = 0; k < 3; k++) {
-        var pushed = false;
-        for (var i = 0; i < geo.rects.length; i++) {
-          var rc = geo.rects[i];
-          if (circleRectHit(p.x, p.y, TANK_R, rc)) { pushOutOfRect(p, rc, TANK_R); pushed = true; }
-        }
-        p.x = clamp(p.x, TANK_R, W - TANK_R);
-        p.y = clamp(p.y, TANK_R, H - TANK_R);
-        if (!pushed) break;
-      }
+      BK.resolveCircle(p, TANK_R, geo.world);
     }
 
     function simulateTankPath(x, y, ang, horizon) {
@@ -254,10 +136,7 @@
           if (b.life >= BULLET_LIFE) break;
           var dead = false;
           for (var sIdx = 0; sIdx < SUBSTEPS; sIdx++) {
-            var px = b.x, py = b.y;
-            b.x += b.vx * SUB_DT;
-            b.y += b.vy * SUB_DT;
-            if (bulletBoundary(b) || bulletBarriers(b, px, py, state.centerBarrierActive === true)) { dead = true; break; }
+            if (BK.step(b, geo.world, SUB_DT).dead) { dead = true; break; }
             xs[n] = b.x; ys[n] = b.y; n++;
           }
           if (dead) break;
@@ -388,10 +267,7 @@
         var sp = selfPath[Math.min(t, selfPath.length - 1)];
         var lead = (t + 1) * DT;
         for (var s = 0; s < SUBSTEPS; s++) {
-          var px = b.x, py = b.y;
-          b.x += b.vx * SUB_DT;
-          b.y += b.vy * SUB_DT;
-          if (bulletBoundary(b) || bulletBarriers(b, px, py, barrierActive)) return null; // 未命中任何坦克
+          if (BK.step(b, geo.world, SUB_DT).dead) return null; // 未命中任何坦克
           // 自伤校验（含反弹回程、含自身规划路径）
           var sdx = b.x - sp.x, sdy = b.y - sp.y;
           if (sdx * sdx + sdy * sdy <= selfR2) return { selfHit: true };
@@ -435,9 +311,7 @@
           var lead = (t + 1) * DT;
           var dead = false;
           for (var si = 0; si < SUBSTEPS; si++) {
-            var px = b.x, py = b.y;
-            b.x += b.vx * SUB_DT; b.y += b.vy * SUB_DT;
-            if (bulletBoundary(b) || bulletBarriers(b, px, py, state.centerBarrierActive === true)) { dead = true; break; }
+            if (BK.step(b, geo.world, SUB_DT).dead) { dead = true; break; }
             var ex = clamp(target.x + target.vx * lead, TANK_R, W - TANK_R);
             var ey = clamp(target.y + target.vy * lead, TANK_R, H - TANK_R);
             var dx = b.x - ex, dy = b.y - ey;

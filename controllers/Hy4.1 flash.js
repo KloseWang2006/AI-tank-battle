@@ -11,68 +11,19 @@
   const HIT_R = BULLET_R + TANK_R;
   const SIM_DT = 1 / (CFG.tickRate * 2); // 与引擎同构：1/120 s
 
-  function circleRectHit(cx, cy, r, rect) {
-    const nx = clamp(cx, rect.x1, rect.x2), ny = clamp(cy, rect.y1, rect.y2);
-    const dx = cx - nx, dy = cy - ny;
-    return dx * dx + dy * dy < r * r;
-  }
-  function pushOut(body, rect, r) {
-    const nx = clamp(body.x, rect.x1, rect.x2), ny = clamp(body.y, rect.y1, rect.y2);
-    let dx = body.x - nx, dy = body.y - ny;
-    const d = Math.hypot(dx, dy);
-    if (d < 1e-6) {
-      const dl = body.x - rect.x1, dr = rect.x2 - body.x;
-      const dt = body.y - rect.y1, db = rect.y2 - body.y;
-      const m = Math.min(dl, dr, dt, db);
-      if (m === dl) { body.x = rect.x1 - r - 0.5; return { nx: -1, ny: 0 }; }
-      if (m === dr) { body.x = rect.x2 + r + 0.5; return { nx: 1, ny: 0 }; }
-      if (m === dt) { body.y = rect.y1 - r - 0.5; return { nx: 0, ny: -1 }; }
-      body.y = rect.y2 + r + 0.5; return { nx: 0, ny: 1 };
-    }
-    const ux = dx / d, uy = dy / d;
-    body.x = nx + ux * (r + 0.5);
-    body.y = ny + uy * (r + 0.5);
-    return { nx: ux, ny: uy };
-  }
-  function buildWallRects(walls) {
-    const h = CFG.wallThick / 2;
-    return walls.map(w => w.y1 === w.y2
-      ? { x1: Math.min(w.x1, w.x2), y1: w.y1 - h, x2: Math.max(w.x1, w.x2), y2: w.y1 + h }
-      : { x1: w.x1 - h, y1: Math.min(w.y1, w.y2), x2: w.x1 + h, y2: Math.max(w.y1, w.y2) });
-  }
-  function advanceBullet(b, state, wallRects) {
+  // 弹道物理统一来自深模块 src/ballistics.js（墙体矩形 / 圆-矩形碰撞 / 子步反弹）
+  const B = TA.Ballistics;
+  const circleRectHit = B.circleRectHit;
+
+  // 与引擎同子步（1/120 s）推进弹道；返回 false 表示弹射耗尽、子弹消亡
+  function advanceBullet(b, world) {
     b.bounceImmune = Math.max(0, b.bounceImmune - SIM_DT);
-    const prev = { x: b.x, y: b.y };
-    b.x += b.vx * SIM_DT;
-    b.y += b.vy * SIM_DT;
-
-    let hitBoundary = false;
-    if (b.x < BULLET_R) { b.x = BULLET_R; b.vx = Math.abs(b.vx); hitBoundary = true; }
-    else if (b.x > CFG.arenaWidth - BULLET_R) { b.x = CFG.arenaWidth - BULLET_R; b.vx = -Math.abs(b.vx); hitBoundary = true; }
-    if (b.y < BULLET_R) { b.y = BULLET_R; b.vy = Math.abs(b.vy); hitBoundary = true; }
-    else if (b.y > CFG.arenaHeight - BULLET_R) { b.y = CFG.arenaHeight - BULLET_R; b.vy = -Math.abs(b.vy); hitBoundary = true; }
-    if (hitBoundary) {
-      if (b.bouncesLeft <= 0) return false;
-      if (b.bounceImmune <= 0) { b.bouncesLeft -= 1; b.bounceImmune = CFG.bounceImmune; }
-    }
-
-    let hitRect = null;
-    for (const r of wallRects) {
-      if (circleRectHit(b.x, b.y, BULLET_R, r)) { hitRect = r; break; }
-    }
-    if (hitRect) {
-      if (b.bouncesLeft <= 0) return false;
-      const n = pushOut(b, hitRect, BULLET_R);
-      if (Math.abs(n.nx) > Math.abs(n.ny)) b.vx = -b.vx;
-      else b.vy = -b.vy;
-      if (b.bounceImmune <= 0) { b.bouncesLeft -= 1; b.bounceImmune = CFG.bounceImmune; }
-    }
-    return true;
+    return !B.step(b, world, SIM_DT).dead;
   }
 
-  function simulate(b, state, wallRects, self, enemy, maxSteps, ev, predCap) {
+  function simulate(b, world, self, enemy, maxSteps, ev, predCap) {
     for (let i = 0; i < maxSteps; i++) {
-      if (!advanceBullet(b, state, wallRects)) break;
+      if (!advanceBullet(b, world)) break;
       const t = (i + 1) * SIM_DT;
       if ((b.x - self.x) ** 2 + (b.y - self.y) ** 2 <= HIT_R * HIT_R) {
         return { safe: false, hitEnemy: false, time: t, bounces: 0 };
@@ -92,12 +43,12 @@
   }
 
   // 全时域子弹轨迹采样（含反弹），每 1/60 s 一点，用于硬规避
-  function samplePath(b, state, wallRects, horizon) {
+  function samplePath(b, world, horizon) {
     const sim = { ...b, bounceImmune: b.bounceImmune || 0 };
     const pts = [];
     const steps = Math.ceil(horizon / SIM_DT);
     for (let i = 0; i < steps; i++) {
-      if (!advanceBullet(sim, state, wallRects)) break;
+      if (!advanceBullet(sim, world)) break;
       if (i % 2 === 1) pts.push({ t: (i + 1) * SIM_DT, x: sim.x, y: sim.y });
     }
     return pts;
@@ -155,7 +106,7 @@
     color: '#ff8a4c',
     movementMode: 'free',
     create() {
-      let wallRects = null;
+      let wallRects = null, world = null;
       let lastFire = -10, lastFireTick = -999, lastBankTick = -100, lastMove = 0, lockMove = null;
       let prevPos = new Map(), evSmooth = { vx: 0, vy: 0 };
       let flowCache = { key: '', dirs: null };
@@ -165,7 +116,12 @@
         decide(state) {
           try {
             if (!wallRects) {
-              wallRects = buildWallRects(state.walls);
+              world = B.createWorld({
+                walls: state.walls, wallThick: CFG.wallThick, bulletRadius: CFG.bulletRadius,
+                bounceImmune: CFG.bounceImmune, arenaWidth: CFG.arenaWidth, arenaHeight: CFG.arenaHeight,
+                cell: CFG.CELL, cols: CFG.COLS, rows: CFG.ROWS
+              });
+              wallRects = world.rects;
             }
             const forcedMove = lockMove; lockMove = null;
             const me = state.self;
@@ -215,7 +171,7 @@
             const paths = [];
             for (const b of state.bullets) {
               if (Math.hypot(b.x - me.x, b.y - me.y) > 680) continue;
-              const pts = samplePath(b, state, wallRects, 1.5);
+              const pts = samplePath(b, world, 1.5);
               if (pts.length) paths.push({ pts, own: b.ownerId === me.id });
             }
 
@@ -322,7 +278,7 @@
                   ? { x: me.x + Math.cos(bestAngle) * CFG.tankSpeed / CFG.tickRate,
                       y: me.y + Math.sin(bestAngle) * CFG.tankSpeed / CFG.tickRate }
                   : me;
-                const r = simulate(b, state, wallRects, simSelf, enemy,
+                const r = simulate(b, world, simSelf, enemy,
                   Math.ceil(CFG.bulletLifetime / SIM_DT), ev, 1.2);
                 return { angle: a, ok: r.safe && r.hitEnemy,
                   bounces: CFG.bulletBounces - b.bouncesLeft, time: r.time };
@@ -356,7 +312,7 @@
                 // 激光瞬时完成，发射后移动不会再撞上它，仅普通子弹需前瞻自身轨迹
                 let selfDanger = false;
                 if (!hasLaser) {
-                  const pts = samplePath(nb, state, wallRects, 0.9);
+                  const pts = samplePath(nb, world, 0.9);
                   const mvx = Math.cos(bestAngle), mvy = Math.sin(bestAngle);
                   const sr2 = (HIT_R + 4) ** 2;
                   for (const pt of pts) {

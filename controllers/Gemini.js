@@ -13,7 +13,6 @@
   const DEFAULT_COLS = 12;
   const DEFAULT_ROWS = 8;
   const DEFAULT_WALL_THICK = 11;
-  const DEFAULT_BORDER_THICK = 6;
   const DEFAULT_TANK_RADIUS = 15;
   const DEFAULT_BULLET_RADIUS = 4;
   const DEFAULT_FIRE_COOLDOWN = 0.4;
@@ -39,125 +38,24 @@
     MOVE_DIRS.push(i * MOVE_ANGLE_STEP);
   }
 
-  // 构建空间分桶墙体索引，将单步碰撞查询降至 O(1~3)
+  // 弹道物理统一来自深模块 src/ballistics.js（墙体索引 / 圆-矩形碰撞 / 子步反弹 / 坦克推出）
+  const BK = TA.Ballistics;
+
+  // 构建空间分桶墙体索引（矩形与分桶由 src/ballistics.js 统一生成，额外保留 horiz 供镜像反弹角计算）
   function buildWallIndex(walls, wallThick, cols, rows, cell) {
-    const h = wallThick / 2;
-    const rects = new Array(walls.length);
+    const world = BK.createWorld({ walls, wallThick, cols, rows, cell });
     for (let i = 0; i < walls.length; i++) {
-      const w = walls[i];
-      if (w.y1 === w.y2) {
-        rects[i] = {
-          x1: Math.min(w.x1, w.x2),
-          y1: w.y1 - h,
-          x2: Math.max(w.x1, w.x2),
-          y2: w.y1 + h,
-          horiz: true
-        };
-      } else {
-        rects[i] = {
-          x1: w.x1 - h,
-          y1: Math.min(w.y1, w.y2),
-          x2: w.x1 + h,
-          y2: Math.max(w.y1, w.y2),
-          horiz: false
-        };
-      }
+      world.rects[i].horiz = walls[i].y1 === walls[i].y2;
     }
-
-    const buckets = new Array(cols * rows);
-    for (let i = 0; i < buckets.length; i++) buckets[i] = [];
-    const MARGIN = 24;
-    for (let i = 0; i < rects.length; i++) {
-      const r = rects[i];
-      const c0 = clamp(Math.floor((r.x1 - MARGIN) / cell), 0, cols - 1);
-      const c1 = clamp(Math.floor((r.x2 + MARGIN) / cell), 0, cols - 1);
-      const r0 = clamp(Math.floor((r.y1 - MARGIN) / cell), 0, rows - 1);
-      const r1 = clamp(Math.floor((r.y2 + MARGIN) / cell), 0, rows - 1);
-      for (let ry = r0; ry <= r1; ry++) {
-        for (let cx = c0; cx <= c1; cx++) {
-          buckets[ry * cols + cx].push(i);
-        }
-      }
-    }
-
-    return { rects, buckets, cols, rows, cell };
-  }
-
-  function buildCenterBorderRects(cz, borderThick) {
-    const h = borderThick / 2;
-    return [
-      { x1: cz.x, y1: cz.y - h, x2: cz.x + cz.w, y2: cz.y + h, side: 'top' },
-      { x1: cz.x, y1: cz.y + cz.h - h, x2: cz.x + cz.w, y2: cz.y + cz.h + h, side: 'bottom' },
-      { x1: cz.x - h, y1: cz.y, x2: cz.x + h, y2: cz.y + cz.h, side: 'left' },
-      { x1: cz.x + cz.w - h, y1: cz.y, x2: cz.x + cz.w + h, y2: cz.y + cz.h, side: 'right' }
-    ];
-  }
-
-  function circleRectHit(cx, cy, r, rect) {
-    const nx = clamp(cx, rect.x1, rect.x2);
-    const ny = clamp(cy, rect.y1, rect.y2);
-    const dx = cx - nx;
-    const dy = cy - ny;
-    return dx * dx + dy * dy < r * r;
+    return { rects: world.rects, buckets: world.buckets, cols, rows, cell, world };
   }
 
   function findWallRect(wi, x, y, r) {
-    const cx = clamp(Math.floor(x / wi.cell), 0, wi.cols - 1);
-    const cy = clamp(Math.floor(y / wi.cell), 0, wi.rows - 1);
-    const list = wi.buckets[cy * wi.cols + cx];
-    for (let i = 0; i < list.length; i++) {
-      const rect = wi.rects[list[i]];
-      if (circleRectHit(x, y, r, rect)) return rect;
-    }
-    return null;
-  }
-
-  function pushOutOfRectInto(body, rect, r, out) {
-    const nx = clamp(body.x, rect.x1, rect.x2);
-    const ny = clamp(body.y, rect.y1, rect.y2);
-    const dx = body.x - nx;
-    const dy = body.y - ny;
-    const d = Math.hypot(dx, dy);
-    if (d < 1e-6) {
-      const dl = body.x - rect.x1;
-      const dr = rect.x2 - body.x;
-      const dt = body.y - rect.y1;
-      const db = rect.y2 - body.y;
-      const m = Math.min(dl, dr, dt, db);
-      if (m === dl) { body.x = rect.x1 - r - 0.5; out.nx = -1; out.ny = 0; return; }
-      if (m === dr) { body.x = rect.x2 + r + 0.5; out.nx = 1; out.ny = 0; return; }
-      if (m === dt) { body.y = rect.y1 - r - 0.5; out.nx = 0; out.ny = -1; return; }
-      body.y = rect.y2 + r + 0.5;
-      out.nx = 0; out.ny = 1;
-      return;
-    }
-    const ux = dx / d;
-    const uy = dy / d;
-    body.x = nx + ux * (r + 0.5);
-    body.y = ny + uy * (r + 0.5);
-    out.nx = ux; out.ny = uy;
+    return wi.world.hitWall(x, y, r);
   }
 
   function resolveTankWalls(body, wi, W, H, r) {
-    const out = { nx: 0, ny: 0 };
-    body.x = clamp(body.x, r, W - r);
-    body.y = clamp(body.y, r, H - r);
-    for (let k = 0; k < 3; k++) {
-      let pushed = false;
-      const cx = clamp(Math.floor(body.x / wi.cell), 0, wi.cols - 1);
-      const cy = clamp(Math.floor(body.y / wi.cell), 0, wi.rows - 1);
-      const list = wi.buckets[cy * wi.cols + cx];
-      for (let i = 0; i < list.length; i++) {
-        const rect = wi.rects[list[i]];
-        if (circleRectHit(body.x, body.y, r, rect)) {
-          pushOutOfRectInto(body, rect, r, out);
-          pushed = true;
-        }
-      }
-      body.x = clamp(body.x, r, W - r);
-      body.y = clamp(body.y, r, H - r);
-      if (!pushed) break;
-    }
+    BK.resolveCircle(body, r, wi.world);
   }
 
   function insideRect(x, y, rect, pad) {
@@ -350,7 +248,6 @@
       const cols = cfg.COLS || DEFAULT_COLS;
       const rows = cfg.ROWS || DEFAULT_ROWS;
       const wallThick = cfg.wallThick || DEFAULT_WALL_THICK;
-      const borderThick = (cfg.centerZone && cfg.centerZone.borderThick) || DEFAULT_BORDER_THICK;
       const tankRadius = cfg.tankRadius || DEFAULT_TANK_RADIUS;
       const bulletRadius = cfg.bulletRadius || DEFAULT_BULLET_RADIUS;
       const hitRadius = tankRadius + bulletRadius;
@@ -366,8 +263,6 @@
       // 静态几何缓存
       let cachedWallsLen = -1;
       let wi = null;
-      let borderRects = null;
-      let cachedCzKey = '';
       let navAdj = null;
 
       // 局内状态记忆（检测到新开局时重置）
@@ -414,79 +309,26 @@
           wi = buildWallIndex(state.walls, wallThick, cols, rows, cell);
           navAdj = buildNavAdj(wi.rects, cols, rows, cell);
         }
-        if (state.centerZone) {
-          const cz = state.centerZone;
-          const key = `${cz.x},${cz.y},${cz.w},${cz.h}`;
-          if (!borderRects || key !== cachedCzKey) {
-            cachedCzKey = key;
-            borderRects = buildCenterBorderRects(cz, borderThick);
-          }
-        }
       }
 
-      // 与 src/engine.js 完全同构的子弹推演
+      // 子弹推演：推进规则统一来自 src/ballistics.js（子步位移 / 边界与墙体反弹 / 弹射耗尽消亡）
       function simulateBulletSamples(ox, oy, vx0, vy0, bouncesLeft0, life0, immune0, cz, barrierActive, W, H, maxTime) {
-        let bx = ox;
-        let by = oy;
-        let vx = vx0;
-        let vy = vy0;
-        let bouncesLeft = bouncesLeft0;
+        const p = {
+          x: ox, y: oy, vx: vx0, vy: vy0,
+          bouncesLeft: bouncesLeft0, bounceImmune: immune0
+        };
         let life = life0;
-        let immune = immune0;
         let elapsed = 0;
         const steps = Math.ceil(maxTime / SUB_DT);
         const samples = [];
-        const body = { x: 0, y: 0 };
-        const outN = { nx: 0, ny: 0 };
 
         for (let s = 1; s <= steps; s++) {
-          const prevX = bx;
-          const prevY = by;
-          bx += vx * SUB_DT;
-          by += vy * SUB_DT;
           elapsed += SUB_DT;
           life += SUB_DT;
-          immune = Math.max(0, immune - SUB_DT);
+          p.bounceImmune = Math.max(0, p.bounceImmune - SUB_DT);
           if (life >= bulletLifetime) break;
-
-          let hitEdge = false;
-          if (bx < bulletRadius) { bx = bulletRadius; vx = Math.abs(vx); hitEdge = true; }
-          else if (bx > W - bulletRadius) { bx = W - bulletRadius; vx = -Math.abs(vx); hitEdge = true; }
-          if (by < bulletRadius) { by = bulletRadius; vy = Math.abs(vy); hitEdge = true; }
-          else if (by > H - bulletRadius) { by = H - bulletRadius; vy = -Math.abs(vy); hitEdge = true; }
-
-          if (hitEdge) {
-            if (bouncesLeft <= 0) break;
-            if (immune <= 0) { bouncesLeft -= 1; immune = bounceImmune; }
-          } else {
-            let hr = findWallRect(wi, bx, by, bulletRadius);
-            if (!hr && barrierActive && cz && borderRects &&
-                prevX >= cz.x && prevX <= cz.x + cz.w &&
-                prevY >= cz.y && prevY <= cz.y + cz.h) {
-              for (let i = 0; i < 4; i++) {
-                const br = borderRects[i];
-                if (!circleRectHit(bx, by, bulletRadius, br)) continue;
-                const outward = (br.side === 'left' && vx < 0) ||
-                                (br.side === 'right' && vx > 0) ||
-                                (br.side === 'top' && vy < 0) ||
-                                (br.side === 'bottom' && vy > 0);
-                if (outward) { hr = br; break; }
-              }
-            }
-            if (hr) {
-              if (bouncesLeft <= 0) break;
-              body.x = bx;
-              body.y = by;
-              pushOutOfRectInto(body, hr, bulletRadius, outN);
-              bx = body.x;
-              by = body.y;
-              if (Math.abs(outN.nx) > Math.abs(outN.ny)) vx = -vx;
-              else vy = -vy;
-              if (immune <= 0) { bouncesLeft -= 1; immune = bounceImmune; }
-            }
-          }
-
-          samples.push({ t: elapsed, x: bx, y: by });
+          if (BK.step(p, wi.world, SUB_DT).dead) break;
+          samples.push({ t: elapsed, x: p.x, y: p.y });
         }
         return samples;
       }
@@ -495,64 +337,26 @@
       function evaluateShot(mx, my, angle, bulletSpeed, maxBounces, selfPos, selfMoveVec, enemies, cz, barrierActive, W, H, maxTime, targetId, targetVel) {
         let bx = mx;
         let by = my;
-        let vx = Math.cos(angle) * bulletSpeed;
-        let vy = Math.sin(angle) * bulletSpeed;
-        let bouncesLeft = maxBounces;
+        const p = {
+          x: mx, y: my, vx: Math.cos(angle) * bulletSpeed, vy: Math.sin(angle) * bulletSpeed,
+          bouncesLeft: maxBounces, bounceImmune: 0
+        };
         let bouncesUsed = 0;
         let life = 0;
-        let immune = 0;
         let minSelfDistPostBounce = Infinity;
         let hitSelf = false;
         const steps = Math.ceil(maxTime / SUB_DT);
-        const body = { x: 0, y: 0 };
-        const outN = { nx: 0, ny: 0 };
         const predPos = { x: 0, y: 0 };
 
         for (let s = 1; s <= steps; s++) {
-          const prevX = bx;
-          const prevY = by;
-          bx += vx * SUB_DT;
-          by += vy * SUB_DT;
           life += SUB_DT;
-          immune = Math.max(0, immune - SUB_DT);
+          p.bounceImmune = Math.max(0, p.bounceImmune - SUB_DT);
           if (life >= bulletLifetime) break;
-
-          let hitEdge = false;
-          if (bx < bulletRadius) { bx = bulletRadius; vx = Math.abs(vx); hitEdge = true; }
-          else if (bx > W - bulletRadius) { bx = W - bulletRadius; vx = -Math.abs(vx); hitEdge = true; }
-          if (by < bulletRadius) { by = bulletRadius; vy = Math.abs(vy); hitEdge = true; }
-          else if (by > H - bulletRadius) { by = H - bulletRadius; vy = -Math.abs(vy); hitEdge = true; }
-
-          if (hitEdge) {
-            if (bouncesLeft <= 0) break;
-            if (immune <= 0) { bouncesLeft -= 1; bouncesUsed += 1; immune = bounceImmune; }
-          } else {
-            let hr = findWallRect(wi, bx, by, bulletRadius);
-            if (!hr && barrierActive && cz && borderRects &&
-                prevX >= cz.x && prevX <= cz.x + cz.w &&
-                prevY >= cz.y && prevY <= cz.y + cz.h) {
-              for (let i = 0; i < 4; i++) {
-                const br = borderRects[i];
-                if (!circleRectHit(bx, by, bulletRadius, br)) continue;
-                const outward = (br.side === 'left' && vx < 0) ||
-                                (br.side === 'right' && vx > 0) ||
-                                (br.side === 'top' && vy < 0) ||
-                                (br.side === 'bottom' && vy > 0);
-                if (outward) { hr = br; break; }
-              }
-            }
-            if (hr) {
-              if (bouncesLeft <= 0) break;
-              body.x = bx;
-              body.y = by;
-              pushOutOfRectInto(body, hr, bulletRadius, outN);
-              bx = body.x;
-              by = body.y;
-              if (Math.abs(outN.nx) > Math.abs(outN.ny)) vx = -vx;
-              else vy = -vy;
-              if (immune <= 0) { bouncesLeft -= 1; bouncesUsed += 1; immune = bounceImmune; }
-            }
-          }
+          const res = BK.step(p, wi.world, SUB_DT);
+          if (res.dead) break;
+          if (res.bounced) bouncesUsed += 1;
+          bx = p.x;
+          by = p.y;
 
           // 检查静止与短期前进的自身安全包络
           const ds = dist(bx, by, selfPos.x, selfPos.y);
@@ -624,62 +428,24 @@
       function isShotSafeFullPath(mx, my, angle, bulletSpeed, maxBounces, selfPos, selfMoveVec, cz, barrierActive, W, H) {
         let bx = mx;
         let by = my;
-        let vx = Math.cos(angle) * bulletSpeed;
-        let vy = Math.sin(angle) * bulletSpeed;
-        let bouncesLeft = maxBounces;
+        const p = {
+          x: mx, y: my, vx: Math.cos(angle) * bulletSpeed, vy: Math.sin(angle) * bulletSpeed,
+          bouncesLeft: maxBounces, bounceImmune: 0
+        };
         let bouncesUsed = 0;
         let life = 0;
-        let immune = 0;
         let minSelfPost = Infinity;
         const steps = Math.ceil(1.6 / SUB_DT);
-        const body = { x: 0, y: 0 };
-        const outN = { nx: 0, ny: 0 };
 
         for (let s = 1; s <= steps; s++) {
-          const prevX = bx;
-          const prevY = by;
-          bx += vx * SUB_DT;
-          by += vy * SUB_DT;
           life += SUB_DT;
-          immune = Math.max(0, immune - SUB_DT);
+          p.bounceImmune = Math.max(0, p.bounceImmune - SUB_DT);
           if (life >= bulletLifetime) break;
-
-          let hitEdge = false;
-          if (bx < bulletRadius) { bx = bulletRadius; vx = Math.abs(vx); hitEdge = true; }
-          else if (bx > W - bulletRadius) { bx = W - bulletRadius; vx = -Math.abs(vx); hitEdge = true; }
-          if (by < bulletRadius) { by = bulletRadius; vy = Math.abs(vy); hitEdge = true; }
-          else if (by > H - bulletRadius) { by = H - bulletRadius; vy = -Math.abs(vy); hitEdge = true; }
-
-          if (hitEdge) {
-            if (bouncesLeft <= 0) break;
-            if (immune <= 0) { bouncesLeft -= 1; bouncesUsed += 1; immune = bounceImmune; }
-          } else {
-            let hr = findWallRect(wi, bx, by, bulletRadius);
-            if (!hr && barrierActive && cz && borderRects &&
-                prevX >= cz.x && prevX <= cz.x + cz.w &&
-                prevY >= cz.y && prevY <= cz.y + cz.h) {
-              for (let i = 0; i < 4; i++) {
-                const br = borderRects[i];
-                if (!circleRectHit(bx, by, bulletRadius, br)) continue;
-                const outward = (br.side === 'left' && vx < 0) ||
-                                (br.side === 'right' && vx > 0) ||
-                                (br.side === 'top' && vy < 0) ||
-                                (br.side === 'bottom' && vy > 0);
-                if (outward) { hr = br; break; }
-              }
-            }
-            if (hr) {
-              if (bouncesLeft <= 0) break;
-              body.x = bx;
-              body.y = by;
-              pushOutOfRectInto(body, hr, bulletRadius, outN);
-              bx = body.x;
-              by = body.y;
-              if (Math.abs(outN.nx) > Math.abs(outN.ny)) vx = -vx;
-              else vy = -vy;
-              if (immune <= 0) { bouncesLeft -= 1; bouncesUsed += 1; immune = bounceImmune; }
-            }
-          }
+          const res = BK.step(p, wi.world, SUB_DT);
+          if (res.dead) break;
+          if (res.bounced) bouncesUsed += 1;
+          bx = p.x;
+          by = p.y;
 
           if (bouncesUsed > 0) {
             const d1 = dist(bx, by, selfPos.x, selfPos.y);
@@ -714,8 +480,6 @@
         const steps = Math.ceil(Math.min(maxTime, 1.3) / SUB_DT);
 
         for (let s = 1; s <= steps; s++) {
-          const prevX = bx;
-          const prevY = by;
           bx += vx * SUB_DT;
           by += vy * SUB_DT;
           life += SUB_DT;
@@ -723,21 +487,6 @@
 
           if (bx < bulletRadius || bx > W - bulletRadius || by < bulletRadius || by > H - bulletRadius) break;
           if (findWallRect(wi, bx, by, bulletRadius)) break;
-          if (barrierActive && cz && borderRects &&
-              prevX >= cz.x && prevX <= cz.x + cz.w &&
-              prevY >= cz.y && prevY <= cz.y + cz.h) {
-            let blocked = false;
-            for (let i = 0; i < 4; i++) {
-              const br = borderRects[i];
-              if (!circleRectHit(bx, by, bulletRadius, br)) continue;
-              const outward = (br.side === 'left' && vx < 0) ||
-                              (br.side === 'right' && vx > 0) ||
-                              (br.side === 'top' && vy < 0) ||
-                              (br.side === 'bottom' && vy > 0);
-              if (outward) { blocked = true; break; }
-            }
-            if (blocked) break;
-          }
 
           const pred = { x: target.x + vel.vx * life, y: target.y + vel.vy * life };
           resolveTankWalls(pred, wi, W, H, tankRadius);
